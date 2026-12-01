@@ -58,6 +58,7 @@ const PAGINAS_SISTEMA = [
   { key:'premiacao',     label:'🏆 Premiação'          },
   { key:'pintura',       label:'🎨 Pintura'             },
   { key:'pedidos',       label:'🧾 Pedidos'            },
+  { key:'programacao',   label:'📋 Programação (fila da produção)' },
   { key:'estoque',       label:'📦 Estoque'            },
   { key:'graficos',      label:'📈 Gráficos'           },
   { key:'relatorios',    label:'📋 Relatórios'         },
@@ -87,6 +88,7 @@ const PERFIS = [
   { key:'producao',  label:'🏭 Produção' },
   { key:'comercial', label:'🏢 Comercial' },
   { key:'estoque',   label:'📦 Estoque' },
+  { key:'expedicao', label:'🚚 Expedição' },
 ];
 
 let permissoesAtuais = {};
@@ -161,6 +163,8 @@ const pageTitles = {
   'consumo-medio': 'Consumo Médio',
   'gerencial': 'Painel Gerencial',
   pedidos: 'Pedidos & Fila de Produção',
+  programacao: 'Programação da Produção',
+  'pedidos-sac': 'Pedidos SAC',
   backup: 'Backup & Restauração',
   epi: 'Controle de EPI',
   empresa: 'Dados da Empresa',
@@ -222,6 +226,8 @@ const PAGE_META_MAIN = {
   pintura:       { icon:'🎨', label:'Pintura', section:'Lançamentos' },
   colaboradores: { icon:'👥', label:'Colaboradores', section:'Cadastros' },
   maquinas:      { icon:'⚙️', label:'Máquinas', section:'Cadastros' },
+  programacao:   { icon:'📋', label:'Programação', section:'Operações' },
+  'pedidos-sac': { icon:'📥', label:'Pedidos SAC', section:'Operações' },
   pedidos:       { icon:'🧾', label:'Pedidos', section:'Operações' },
   estoque:       { icon:'📦', label:'Estoque', section:'Operações' },
   epi:           { icon:'🦺', label:'EPI', section:'Operações' },
@@ -261,6 +267,22 @@ async function carregarAcessoPrincipal() {
   try {
     me = await api('/auth/me');
     window.usuarioLogado = me;
+    // Quem não é do Comercial mas "também é vendedor" ganha o atalho para o portal do vendedor
+    try {
+      if (me.tambem_vendedor && me.role !== 'comercial' && !document.getElementById('btn-meus-pedidos-vend')) {
+        const btnPortais = document.querySelector('.btn-topbar[onclick*="toggleSectorMenu"]');
+        const ref = btnPortais ? (btnPortais.closest('.sector-switcher') || btnPortais) : null;
+        if (ref && ref.parentNode) {
+          const b = document.createElement('button');
+          b.id = 'btn-meus-pedidos-vend';
+          b.className = 'btn btn-sm btn-secondary btn-topbar';
+          b.title = 'Portal do vendedor: os pedidos em que você é o vendedor';
+          b.textContent = '🧾 Meus Pedidos';
+          b.onclick = () => { window.location.href = '/comercial'; };
+          ref.parentNode.insertBefore(b, ref);
+        }
+      }
+    } catch (e) {}
     if (me.deve_alterar_senha) {
       window.location.href = '/login?change_password=1';
       return;
@@ -281,10 +303,21 @@ async function carregarAcessoPrincipal() {
     modoSimplificadoPerfil = me.permissions
       ? me.permissions.split(',').map(p => p.trim()).includes('producao_simplificada')
       : false;
+    // Programação da Produção: o gestor sempre vê; os outros só depois de liberada e com a página no perfil
+    if (perfilAtual === 'gestor' && !paginasLiberadas.includes('programacao')) {
+      const iPed = paginasLiberadas.indexOf('pedidos');
+      paginasLiberadas.splice(iPed >= 0 ? iPed : paginasLiberadas.length, 0, 'programacao');
+    }
+    // Pedidos SAC agora é uma aba dentro de Pedidos (ao lado de Acompanhamento), não item do menu
+    paginasLiberadas = paginasLiberadas.filter(p => p !== 'pedidos-sac');
+    if (paginasLiberadas.includes('programacao') && perfilAtual !== 'gestor') {
+      const stProg = await _progStatus(true);
+      if (!stProg.pode_ver) paginasLiberadas = paginasLiberadas.filter(p => p !== 'programacao');
+    }
     
     const path = window.location.pathname;
     const params = new URLSearchParams(window.location.search);
-    const temPaginaSolicitada = params.has('page') || params.has('pagina') || params.has('perfil') || params.has('setor');
+    const temPaginaSolicitada = params.has('page') || params.has('pagina') || params.has('perfil') || params.has('setor') || params.has('importar') || params.has('editar') || params.has('prog');
 
     if ((path === '/' || path === '/index.html') && !temPaginaSolicitada) {
       if (me.role === 'producao') {
@@ -294,11 +327,9 @@ async function carregarAcessoPrincipal() {
           return;
         }
       } else if (me.role === 'comercial') {
-        // Comercial agora pode usar o painel principal quando tiver outras abas liberadas
-        // pelo Controle de Acesso. Antes o sistema sempre redirecionava para /comercial,
-        // que é uma tela simplificada somente de pedidos.
-        const somentePedidos = paginasLiberadas.every(p => ['pedidos'].includes(p));
-        if (somentePedidos) {
+        // Vendedor entra sempre pelo portal /comercial (Meus Pedidos). As outras
+        // páginas liberadas pelo Controle de Acesso abrem pelo painel com ?page=.
+        if (paginasLiberadas.includes('pedidos') || !paginasLiberadas.length) {
           window.location.href = '/comercial';
           return;
         }
@@ -319,7 +350,8 @@ async function carregarAcessoPrincipal() {
     gestor: '🖥️ Setor Gestor',
     producao: '🏭 Setor Produção',
     comercial: '🏢 Setor Comercial',
-    estoque: '📦 Setor Estoque'
+    estoque: '📦 Setor Estoque',
+    expedicao: '🚚 Setor Expedição'
   }[perfilAtual] || '🖥️ Setor Gestor';
 
   const sectorBadgeEl = document.getElementById('topbar-setor');
@@ -329,6 +361,10 @@ async function carregarAcessoPrincipal() {
   }
 
   montarMenuPrincipal();
+  if (perfilAtual === 'gestor') { atualizarBadgeProgramacao(); setInterval(atualizarBadgeProgramacao, 60000); }
+  // Perfil com uma página só (ex.: Expedição): a barra lateral não serve para nada — esconde
+  const paginasNoMenu = paginasLiberadas.filter(k => document.getElementById('page-' + k));
+  if (perfilAtual !== 'gestor' && paginasNoMenu.length <= 1) document.body.classList.add('sem-sidebar');
   iniciarPollComunicacao();
 }
 
@@ -347,6 +383,8 @@ function montarMenuPrincipal() {
     ${items.map(item => `
       <a class="nav-item" data-page="${item.key}" onclick="showPage('${item.key}')" style="cursor:pointer">
         <span class="icon">${item.icon}</span> ${item.label}
+        ${item.key === 'pedidos' ? '<span id="nav-sac-badge" title="Vendas do SAC esperando a sua decisão (aba Pedidos SAC)" style="display:none;background:#f5b81c;color:#1a1300;font-size:10px;font-weight:700;padding:2px 6px;border-radius:20px;margin-left:4px">0</span>' : ''}
+        ${item.key === 'programacao' ? '<span id="nav-prog-badge" title="Prioridades esperando a sua aprovação" style="display:none;background:#8b5cf6;color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:20px;margin-left:4px">0</span>' : ''}
         ${item.key === 'pedidos' ? '<span id="nav-pedidos-badge" style="display:none;background:var(--danger);color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:20px;margin-left:4px">!</span>' : ''}
         ${item.key === 'estoque' ? '<span id="nav-alerta-badge" style="display:none;background:var(--danger);color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:20px;margin-left:4px">!</span>' : ''}
         ${item.key === 'epi' ? '<span id="nav-epi-badge" style="display:none;background:var(--danger);color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:20px;margin-left:4px">!</span>' : ''}
@@ -360,6 +398,17 @@ function paginaPermitida(name) {
 }
 
 function showPage(name) {
+  // Pedidos SAC virou aba de Pedidos: links/atalhos antigos caem na aba certa
+  if (name === 'pedidos-sac') {
+    showPage('pedidos');
+    setTimeout(() => switchPedidosTab('sac'), 50);
+    return;
+  }
+  // Vendedor (Comercial) trabalha os pedidos no portal /comercial (Meus Pedidos)
+  if (name === 'pedidos' && window.usuarioLogado && window.usuarioLogado.role === 'comercial' && !window._modoImportarVendedor) {
+    window.location.href = '/comercial';
+    return;
+  }
   if (!paginaPermitida(name)) {
     showAlert('Acesso não liberado para este perfil.', 'danger');
     return;
@@ -392,11 +441,13 @@ function showPage(name) {
     'consumo-medio': loadConsumoMedio,
     'gerencial': loadGerencial,
     pedidos: loadPedidos_init,
-    backup: () => {},
+    programacao: loadProgramacao,
+    'pedidos-sac': () => window.sacCarregar && window.sacCarregar(),
+    backup: () => { if (typeof carregarInfoBackup === 'function') carregarInfoBackup(); },
     epi: loadEPI,
     comunicacao: loadComunicacao,
     empresa: loadEmpresa,
-    permissoes: loadPermissoes,
+    permissoes: () => { loadPermissoes(); carregarVendedorDesde(); carregarConfigProgramacao(); },
     'perm-usuarios': loadPermUsuarios
   };
   if (handlers[name]) handlers[name]();
@@ -1563,6 +1614,8 @@ async function loadProducao() {
           <div class="card-sub">dias com produção</div>
         </div>`;
     }
+    window._prodRowsById = {};
+    rows.forEach(r => { window._prodRowsById[r.id] = r; });
     const tbody = document.getElementById('prod-tbody');
     if (!rows.length) {
       tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:32px">Nenhum registro encontrado</td></tr>';
@@ -1574,6 +1627,20 @@ async function loadProducao() {
           ${temPermissao('producao', 'editar') ? `<button class="btn btn-sm btn-secondary" onclick="event.stopPropagation();editarProducao(${r.id}, ${r.colaborador_id}, ${r.maquina_id}, '${r.data}', ${r.meta}, ${r.producao}, ${r.produto_estoque_id || 'null'}, ${r.perda_quantidade || 0}, ${r.sobra_quantidade || 0}, '${r.pedido_numero || ''}')">✏️</button>` : ''}
           ${temPermissao('producao', 'deletar') ? `<button class="btn btn-sm btn-danger" onclick="event.stopPropagation();deletarProducao(${r.id})">✕</button>` : ''}
         </td>`;
+    // O que foi feito em cada lançamento, produto a produto (ex.: pedido com 300ml e 500ml)
+    const _resumoItensProd = (r) => {
+      const its = (r.itens || []).filter(i => (+i.quantidade || 0) > 0 || (+i.perda_quantidade || 0) > 0 || (+i.sobra_quantidade || 0) > 0);
+      if (!its.length) return '';
+      const linhas = its.map(i => {
+        const extras = [];
+        if ((+i.perda_quantidade || 0) > 0) extras.push('<span style="color:var(--danger)">perda ' + fmtNum(i.perda_quantidade) + '</span>');
+        if ((+i.sobra_quantidade || 0) > 0) extras.push('sobra ' + fmtNum(i.sobra_quantidade));
+        const nome = i.produto_estoque_id ? _escHtml(i.produto_nome || ('Produto #' + i.produto_estoque_id))
+          : '<span style="color:var(--warn)" title="Este lançamento não baixou estoque">⚠️ sem produto vinculado</span>';
+        return '<div>• ' + nome + ': <b style="color:var(--text)">' + fmtNum(i.quantidade || 0) + '</b>' + (extras.length ? ' · ' + extras.join(' · ') : '') + '</div>';
+      }).join('');
+      return '<div style="font-size:11.5px;color:var(--muted);margin-top:3px;line-height:1.45">' + linhas + '</div>';
+    };
     const _grupos = {};
     rows.forEach(r => {
       const k = r.colaborador_id + '|' + r.data;
@@ -1593,7 +1660,7 @@ async function loadProducao() {
         const r = g.itens[0];
         return `<tr>
           <td><span style="display:inline-block;width:14px"></span>${fmtDate(g.data)}</td>
-          <td><strong>${g.colaborador_nome}</strong></td>
+          <td><strong>${g.colaborador_nome}</strong><div style="font-size:12px;color:var(--muted);margin-top:2px">↳ ${r.pedido_numero ? ('Pedido ' + r.pedido_numero) : 'Manual'}</div>${_resumoItensProd(r)}</td>
           <td>${maq}</td>
           <td>${fmtNum(g.meta)}</td>
           <td>${fmtNum(g.producao)}</td>
@@ -1613,7 +1680,7 @@ async function loadProducao() {
       </tr>`;
       h += g.itens.map(r => `<tr class="prod-sub-${gid}" style="display:none;background:var(--surface2)">
           <td></td>
-          <td style="padding-left:18px;color:var(--muted)">↳ ${r.pedido_numero ? ('Pedido ' + r.pedido_numero) : 'Manual'}</td>
+          <td style="padding-left:18px;color:var(--muted)">↳ ${r.pedido_numero ? ('Pedido ' + r.pedido_numero) : 'Manual'}${_resumoItensProd(r)}</td>
           <td>${r.maquina_nome}</td>
           <td style="color:var(--muted)">—</td>
           <td>${fmtNum(r.producao)}</td>
@@ -2122,6 +2189,7 @@ let revendaProdutos = [];
 const TIPOS_PERDA_MOD = ['Quebra','Defeito','Erro na Produção','Mal formado','Fora de especificação','Falta na embalagem','Outros'];
 
 async function openModalProducao() {
+  if (typeof _prodParaEstoqueReset === 'function') _prodParaEstoqueReset();
   const [mqs, cols, prods, pedidos] = await Promise.all([
     api('/maquinas/'),
     api('/colaboradores/?contexto=producao'),
@@ -2340,8 +2408,16 @@ async function buscarPedidoManual() {
   } catch (e) { if (aviso) aviso.textContent = ''; }
 }
 
+function _prodParaEstoqueReset() {
+  const w = document.getElementById('prod-para-estoque-wrap');
+  if (w) w.style.display = 'none';
+  const ck = document.getElementById('prod-para-estoque');
+  if (ck) { ck.checked = false; ck.dataset.original = ''; ck.dataset.pedidoId = ''; }
+}
+
 async function onProdPedidoChange() {
   const pedId = document.getElementById('prod-pedido').value;
+  _prodParaEstoqueReset();
   if (!pedId) {
     prodItens = [{ produto_id: null, producao: 0, sobra: 0, perdas: [] }];
     document.getElementById('prod-pedido-manual').value = '';
@@ -2355,6 +2431,19 @@ async function onProdPedidoChange() {
     
     // Auto-preencher o número manual para compatibilidade de visualização
     document.getElementById('prod-pedido-manual').value = p.numero_pedido;
+
+    // Destino da produção: estoque do cliente (só para pedidos ainda não liberados para a Expedição)
+    const ck = document.getElementById('prod-para-estoque');
+    const wrap = document.getElementById('prod-para-estoque-wrap');
+    if (ck && wrap && !p.origem_estoque_cliente && ['aberto', 'em_producao', 'produzido', 'em_estoque'].includes(p.status || 'aberto')) {
+      const marcado = !!p.para_estoque_cliente;
+      ck.checked = marcado;
+      ck.dataset.original = marcado ? '1' : '0';
+      ck.dataset.pedidoId = String(p.id);
+      const dica = document.getElementById('prod-para-estoque-dica');
+      if (dica) dica.textContent = p.cliente_estoque_programado && !marcado ? '(cliente com estoque programado)' : '';
+      wrap.style.display = 'flex';
+    }
     
     // Itens de revenda não são produzidos — não entram em "Produtos Produzidos"
     const itensProducao = (p.itens || []).filter(i => !_itemEhRevenda(i));
@@ -2778,7 +2867,24 @@ async function editarProducao(id, colId, maqId, data, meta, producao, produtoEst
   document.getElementById('modal-prod-title').textContent = 'Editar Produção';
   document.getElementById('prod-save-btn').textContent = 'Atualizar';
 
-  const isSimplificado = !produtoEstoqueId;
+  // Detalhe salvo do lançamento (produto a produto, com cada motivo de perda)
+  const _row = (window._prodRowsById || {})[id];
+  const _itensSalvos = (_row && _row.itens) || [];
+  const _temProdutoNosItens = _itensSalvos.some(i => i.produto_estoque_id);
+  const _mapPerdas = (lst) => (lst || []).map(pl => ({ quantidade: +pl.quantidade || 0, tipo_perda: pl.tipo_perda || 'Quebra', observacao: pl.observacao || '', nao_baixar_estoque: !!pl.nao_baixar_estoque }));
+  // garante que o produto apareça na lista de escolha, mesmo se for de categoria de revenda
+  _itensSalvos.forEach(i => {
+    if (i.produto_estoque_id && !prodEstoqueCache.some(p => p.id === i.produto_estoque_id)) {
+      const pr = (prodRevendaCache || []).find(p => p.id === i.produto_estoque_id);
+      prodEstoqueCache.push(pr || { id: i.produto_estoque_id, nome: i.produto_nome || ('Produto #' + i.produto_estoque_id), quantidade_atual: 0, unidade: '' });
+    }
+  });
+  const _multi = _itensSalvos.length > 1 || (_temProdutoNosItens && !produtoEstoqueId);
+
+  // Lançamento sem produto abre no formulário completo (com a escolha do produto e
+  // "+ Adicionar Produto"), para poder vincular e baixar o estoque na edição.
+  // Só fica no simplificado se o perfil de quem edita for o simplificado.
+  const isSimplificado = !produtoEstoqueId && !_multi && modoSimplificadoPerfil;
   const toggleContainerEdit = document.getElementById('prod-toggle-container');
   if (toggleContainerEdit) toggleContainerEdit.style.display = 'none';
   const checkbox = document.getElementById('prod-toggle-simplificado');
@@ -2792,8 +2898,19 @@ async function editarProducao(id, colId, maqId, data, meta, producao, produtoEst
     document.getElementById('prod-simples-sobra').value = sobraQtd || '';
     document.getElementById('prod-simples-tipo-perda').value = 'Quebra';
     prodItens = [{ produto_id: null, producao: producao, sobra: sobraQtd, perdas: (perdaQtd > 0 ? [{ quantidade: perdaQtd, tipo_perda: 'Quebra', observacao: '' }] : []) }];
+  } else if (_multi) {
+    // lançamento com vários produtos: cada um volta na sua linha, com produção, sobra e perdas
+    prodItens = _itensSalvos.map(i => ({
+      produto_id: i.produto_estoque_id || null,
+      producao: +i.quantidade || 0,
+      sobra: +i.sobra_quantidade || 0,
+      perdas: _mapPerdas(i.perdas)
+    }));
   } else {
-    prodItens = [{ produto_id: produtoEstoqueId, producao: producao, sobra: sobraQtd, perdas: (perdaQtd > 0 ? [{ quantidade: perdaQtd, tipo_perda: 'Quebra', observacao: '' }] : []) }];
+    const _it0 = _itensSalvos.find(i => i.produto_estoque_id === produtoEstoqueId);
+    prodItens = [{ produto_id: produtoEstoqueId, producao: producao, sobra: sobraQtd,
+                   perdas: (_it0 && _it0.perdas && _it0.perdas.length) ? _mapPerdas(_it0.perdas)
+                         : (perdaQtd > 0 ? [{ quantidade: perdaQtd, tipo_perda: 'Quebra', observacao: '' }] : []) }];
   }
 
   toggleFormSimplificado();
@@ -2822,17 +2939,36 @@ async function editarProducao(id, colId, maqId, data, meta, producao, produtoEst
   }
 }
 
-async function postProducaoComConfirmacao(payload) {
-  try {
-    return await api('/producao/', 'POST', payload);
-  } catch (e) {
-    if ((e.message || '').includes('pedido_duplicado')) {
-      const ok = confirm('Já existe um lançamento do pedido ' + (payload.pedido_numero || '') + ' nesta data.\n\nDeseja lançar mesmo assim?');
-      if (!ok) throw new Error('__CANCELADO__');
-      return await api('/producao/', 'POST', Object.assign({}, payload, { confirmado: true }));
+// Envia o lançamento e trata as confirmações que o servidor pede:
+//  - pedido_duplicado: mesmo pedido já lançado nesta data;
+//  - excede_pedido:    a produção vai passar da quantidade do pedido;
+//  - fora_do_pedido:   (gestor) produto que não está no pedido -> incluir no pedido e lançar.
+async function _enviarProducao(method, path, payload) {
+  const extra = {};
+  for (let tentativa = 0; tentativa < 4; tentativa++) {
+    try {
+      return await api(path, method, Object.assign({}, payload, extra));
+    } catch (e) {
+      const m = e.message || '';
+      if (m.includes('pedido_duplicado') && !extra.confirmado) {
+        if (!confirm('Já existe um lançamento do pedido ' + (payload.pedido_numero || '') + ' nesta data.\n\nDeseja lançar mesmo assim?')) throw new Error('__CANCELADO__');
+        extra.confirmado = true; continue;
+      }
+      if (m.startsWith('fora_do_pedido::') && !extra.incluir_no_pedido) {
+        if (!confirm('⚠ Produto fora do pedido\n\n' + m.slice(16))) throw new Error('__CANCELADO__');
+        extra.incluir_no_pedido = true; continue;
+      }
+      if (m.startsWith('excede_pedido::') && !extra.confirmar_excesso) {
+        if (!confirm('⚠ Passa da quantidade do pedido\n\n' + m.slice(15))) throw new Error('__CANCELADO__');
+        extra.confirmar_excesso = true; continue;
+      }
+      throw e;
     }
-    throw e;
   }
+}
+
+async function postProducaoComConfirmacao(payload) {
+  return _enviarProducao('POST', '/producao/', payload);
 }
 
 function showConfirmProducao(titulo, html, onConfirm) {
@@ -2928,9 +3064,28 @@ async function executarSalvarProducao() {
 
 
   try {
-    if (editId) {
-      const item = prodItens[0];
-      await api('/producao/' + editId, 'PUT', {
+    const _mapPerdasEnvio = (lst) => (lst || []).map(pl => ({ quantidade: pl.quantidade || 0, tipo_perda: pl.tipo_perda, observacao: pl.observacao || null, nao_baixar_estoque: !!pl.nao_baixar_estoque }));
+    const _validosEdit = prodItens.filter(i => (i.producao || 0) > 0 || _totalPerdaItem(i) > 0 || (i.sobra || 0) > 0);
+    if (editId && _validosEdit.length > 1) {
+      // edição de lançamento com vários produtos: manda item por item (baixa certa em cada produto)
+      await _enviarProducao('PUT', '/producao/' + editId, {
+        colaborador_id: colId, maquina_id: maqId, data, meta,
+        producao: totalProducao,
+        produto_estoque_id: null,
+        perda_quantidade: _validosEdit.reduce((s, i) => s + _totalPerdaItem(i), 0),
+        sobra_quantidade: _validosEdit.reduce((s, i) => s + (i.sobra || 0), 0),
+        pedido_numero: pedidoManual || null,
+        itens: _validosEdit.map(i => ({
+          produto_estoque_id: i.produto_id,
+          quantidade: i.producao || 0,
+          sobra_quantidade: i.sobra || 0,
+          perdas: _mapPerdasEnvio(i.perdas)
+        }))
+      });
+      showAlert('Produção atualizada!');
+    } else if (editId) {
+      const item = _validosEdit[0] || prodItens[0];
+      await _enviarProducao('PUT', '/producao/' + editId, {
         colaborador_id: colId, maquina_id: maqId, data, meta,
         producao: item.producao || 0,
         produto_estoque_id: item.produto_id,
@@ -2982,6 +3137,13 @@ async function executarSalvarProducao() {
             perdas: (i.perdas || []).map(pl => ({ quantidade: pl.quantidade || 0, tipo_perda: pl.tipo_perda, observacao: pl.observacao || null, nao_baixar_estoque: !!pl.nao_baixar_estoque }))
           }))
         });
+      }
+
+      // Destino do pedido (estoque do cliente) antes de atualizar o progresso, para o status sair certo
+      const ckEst = document.getElementById('prod-para-estoque');
+      if (ckEst && ckEst.dataset.pedidoId && (ckEst.checked ? '1' : '0') !== ckEst.dataset.original) {
+        try { await api('/pedidos/' + ckEst.dataset.pedidoId + '/para-estoque', 'PUT', { ativo: ckEst.checked }); }
+        catch (err) { showAlert('Produção salva, mas não deu para marcar o estoque do cliente: ' + err.message, 'warn'); }
       }
 
       // Atualizar o progresso de produção dos itens do pedido associado
@@ -3285,9 +3447,47 @@ async function loadColaboradores() {
   `).join('');
 }
 
+const COL_CAMPOS_CADASTRO = {
+  nome_completo: 'col-nome-completo', cpf: 'col-cpf', rg: 'col-rg', data_nascimento: 'col-data-nascimento',
+  data_admissao: 'col-data-admissao', cargo: 'col-cargo', setor: 'col-setor', telefone: 'col-telefone',
+  email: 'col-email', cep: 'col-cep', logradouro: 'col-logradouro', numero: 'col-numero', bairro: 'col-bairro',
+  cidade: 'col-cidade', uf: 'col-uf', pis: 'col-pis', ctps: 'col-ctps', contato_emergencia: 'col-contato-emergencia',
+  observacoes: 'col-observacoes',
+};
+function _colPreencherCadastro(c) {
+  Object.entries(COL_CAMPOS_CADASTRO).forEach(([k, id]) => { const el = document.getElementById(id); if (el) el.value = (c && c[k]) || ''; });
+  const det = document.getElementById('col-cadastro-completo');
+  if (det) det.open = !!(c && Object.keys(COL_CAMPOS_CADASTRO).some(k => c[k]));
+}
+// O nome da produção não muda por engano: ao editar fica travado, com botão para destravar
+function _colTravarNome(travar) {
+  const el = document.getElementById('col-nome'), bt = document.getElementById('col-nome-destravar');
+  el.readOnly = travar; el.style.opacity = travar ? '.75' : '';
+  bt.style.display = travar ? '' : 'none';
+}
+function destravarNomeColaborador() {
+  if (!confirm('Este nome aparece em Produção Diária, Premiação e relatórios.\n\nAlterar mesmo assim? (para o nome do documento, use "Nome completo" no cadastro completo)')) return;
+  _colTravarNome(false);
+  document.getElementById('col-nome').focus();
+}
+async function buscarCepColaborador() {
+  const cep = (document.getElementById('col-cep').value || '').replace(/\D/g, '');
+  if (cep.length !== 8) return;
+  try {
+    const r = await fetch(`https://viacep.com.br/ws/${cep}/json/`);
+    const d = await r.json();
+    if (d.erro) return;
+    const set = (id, v) => { const el = document.getElementById(id); if (el && !el.value) el.value = v || ''; };
+    set('col-logradouro', d.logradouro); set('col-bairro', d.bairro); set('col-cidade', d.localidade); set('col-uf', d.uf);
+  } catch (e) { /* sem internet: preenche à mão */ }
+}
+
 async function openModalColaborador() {
   document.getElementById('col-id').value = '';
   document.getElementById('col-nome').value = '';
+  document.getElementById('modal-colaborador-title').textContent = 'Cadastrar Colaborador';
+  _colTravarNome(false);
+  _colPreencherCadastro(null);
   await carregarTiposColaborador('operador');
   const mqs = await api('/maquinas/');
   document.getElementById('col-maquina').innerHTML =
@@ -3306,6 +3506,9 @@ async function editColaborador(id) {
   const mqs = await api('/maquinas/');
   document.getElementById('col-id').value = c.id;
   document.getElementById('col-nome').value = c.nome;
+  document.getElementById('modal-colaborador-title').textContent = 'Editar Colaborador';
+  _colTravarNome(true);
+  _colPreencherCadastro(c);
   await carregarTiposColaborador(c.tipo);
   document.getElementById('col-maquina').innerHTML =
     mqs.filter(m => m.ativa).map(m =>
@@ -3331,6 +3534,8 @@ async function salvarColaborador() {
     maquina_id: tipo === 'operador' && maquinaVal ? +maquinaVal : null,
     ativo: 1
   };
+  Object.entries(COL_CAMPOS_CADASTRO).forEach(([k, idc]) => { const el = document.getElementById(idc); if (el) body[k] = el.value.trim(); });
+  if (body.uf) body.uf = body.uf.toUpperCase().slice(0, 2);
   const btn = document.getElementById('btn-salvar-colaborador');
   if (btn) btn.disabled = true;
   try {
@@ -3841,7 +4046,7 @@ async function loadRelEstoque() {
     ].join('');
     thead.innerHTML = '<tr><th>Data</th><th>Código</th><th>Produto</th><th>Categoria</th><th>Tipo</th><th>Quantidade</th><th>Saldo Depois</th><th>Motivo/Obs.</th></tr>';
     tbody.innerHTML = movs.length ? movs.map(m => {
-      const tipoLabel = {entrada:'Entrada',saida:'Saída',perda:'Perda',ajuste:'Ajuste'}[m.tipo] || m.tipo;
+      const tipoLabel = {entrada:'Entrada',saida:'Saída',perda:'Perda',ajuste:'Ajuste',sobra:'Sobra',estorno:'Estorno'}[m.tipo] || m.tipo;
       const pill = m.tipo === 'entrada' ? 'pill-success' : (m.tipo === 'perda' ? 'pill-danger' : 'pill-warn');
       return `<tr>
         <td>${fmtDate(m.data)}</td>
@@ -3851,7 +4056,7 @@ async function loadRelEstoque() {
         <td><span class="pill ${pill}">${tipoLabel}</span></td>
         <td>${fmtNum(m.quantidade)}</td>
         <td>${fmtNum(m.saldo_posterior)}</td>
-        <td>${m.motivo || m.observacao || '—'}</td>
+        <td>${_escHtml([m.motivo, (m.observacao && m.observacao !== m.motivo) ? m.observacao : ''].filter(Boolean).join(' · ') || '—')}</td>
       </tr>`;
     }).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:28px">Nenhuma movimentação encontrada</td></tr>';
     return;
@@ -4194,7 +4399,7 @@ async function loadPermissoes() {
 
   // Regras de lançamento — mesmo padrão visual das páginas, mas controla uma
   // regra de negócio (obrigar número do pedido), não acesso a página.
-  html += `<tr><td colspan="5" class="perm-group-header">⚙️ Regras de Lançamento</td></tr>`;
+  html += `<tr><td colspan="${PERFIS.length + 1}" class="perm-group-header">⚙️ Regras de Lançamento</td></tr>`;
   html += (() => {
     const cols = PERFIS.map(perf => {
       const checked = perfisExigemPedido.includes(perf.key);
@@ -4210,7 +4415,7 @@ async function loadPermissoes() {
   })();
   
   // Section 1: Painel Principal
-  html += `<tr><td colspan="5" class="perm-group-header" style="border-top:1px solid var(--border)">🖥️ Módulos do Painel Principal (Gestor)</td></tr>`;
+  html += `<tr><td colspan="${PERFIS.length + 1}" class="perm-group-header" style="border-top:1px solid var(--border)">🖥️ Módulos do Painel Principal (Gestor)</td></tr>`;
   html += PAGINAS_SISTEMA.map(pg => {
     const cols = PERFIS.map(perf => {
       const chave = 'perm_' + perf.key;
@@ -4228,7 +4433,7 @@ async function loadPermissoes() {
   }).join('');
   
   // Section 2: Portais & Apps Mobile
-  html += `<tr><td colspan="5" class="perm-group-header" style="border-top:1px solid var(--border)">📱 Postos de Trabalho & Apps Mobile</td></tr>`;
+  html += `<tr><td colspan="${PERFIS.length + 1}" class="perm-group-header" style="border-top:1px solid var(--border)">📱 Postos de Trabalho & Apps Mobile</td></tr>`;
   html += PORTAIS_MOBILE.map(pg => {
     const cols = PERFIS.map(perf => {
       const chave = 'perm_' + perf.key;
@@ -4360,34 +4565,82 @@ async function loadEntregas() {
   const tbody = document.getElementById('epi-entregas-tbody');
   if(!tbody) return;
   if(!rows.length){tbody.innerHTML='<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:28px">Nenhum registro</td></tr>';return;}
-  tbody.innerHTML = rows.map(r=>{
-    const sc=r.status_calculado||r.status;
-    const st=EPI_STATUS[sc]||{label:sc,pill:'pill-info'};
-    const dias=r.dias_restantes;
-    const cor=dias<0?'var(--danger)':dias<=30?'var(--warn)':'var(--success)';
-    return `<tr>
-      <td><strong>${r.colaborador_nome}</strong></td>
-      <td>${r.epi_nome}</td>
-      <td style="color:var(--muted)">${r.epi_categoria||'—'}</td>
-      <td>${fmtDate(r.data_entrega)}</td>
-      <td>${fmtDate(r.data_validade)}</td>
-      <td style="color:${cor};font-weight:600">${dias<0?'Vencido':dias+'d'}</td>
-      <td><span class="pill ${st.pill}">${st.label}</span></td>
-      <td class="flex gap-2">
-        <button class="btn btn-sm btn-secondary" title="Gerar comprovante deste funcionário" onclick="gerarComprovante(${r.colaborador_id})">🖨️</button>
-        ${temPermissao('epi', 'editar') ? `<button class="btn btn-sm btn-secondary" onclick="renovarEPI(${r.id},${r.colaborador_id},${r.epi_id})">🔄</button>` : ''}
-        ${temPermissao('epi', 'deletar') ? `<button class="btn btn-sm btn-danger" onclick="deletarEntrega(${r.id})">✕</button>` : ''}
-      </td>
-    </tr>`;
+  // Uma linha por funcionário; os EPIs ficam embutidos e abrem ao clicar (como os pedidos na Produção)
+  const grupos = {};
+  rows.forEach(r => { (grupos[r.colaborador_id] = grupos[r.colaborador_id] || { id: r.colaborador_id, nome: r.colaborador_nome, itens: [] }).itens.push(r); });
+  const ordemSt = { vencido: 0, vencendo: 1, ativo: 2, extraviado: 3, devolvido: 4 };
+  const lista = Object.values(grupos).map(g => {
+    g.itens.sort((a, b) => (ordemSt[a.status_calculado] ?? 9) - (ordemSt[b.status_calculado] ?? 9) || (a.dias_restantes ?? 99999) - (b.dias_restantes ?? 99999));
+    const ativos = g.itens.filter(r => ['ativo', 'vencendo', 'vencido'].includes(r.status_calculado));
+    g.minDias = ativos.length ? Math.min(...ativos.map(r => r.dias_restantes ?? 99999)) : null;
+    g.venc = g.itens.filter(r => r.status_calculado === 'vencido').length;
+    g.vcdo = g.itens.filter(r => r.status_calculado === 'vencendo').length;
+    g.ultima = g.itens.map(r => r.data_entrega || '').sort().pop();
+    g.proxVal = ativos.map(r => r.data_validade || '').filter(Boolean).sort()[0] || '';
+    return g;
+  }).sort((a, b) => (b.venc - a.venc) || (b.vcdo - a.vcdo) || String(a.nome).localeCompare(String(b.nome), 'pt-BR'));
+  if (!window._epiExpandidos) window._epiExpandidos = new Set();
+  if (lista.length === 1) window._epiExpandidos.add(String(lista[0].id));
+  const podeEditar = temPermissao('epi', 'editar'), podeDel = temPermissao('epi', 'deletar');
+  tbody.innerHTML = lista.map(g => {
+    const aberto = window._epiExpandidos.has(String(g.id));
+    const cor = g.minDias == null ? 'var(--muted)' : g.minDias < 0 ? 'var(--danger)' : g.minDias <= 30 ? 'var(--warn)' : 'var(--success)';
+    const resumo = g.venc ? `<span class="pill pill-danger">⛔ ${g.venc} vencido(s)</span>` : g.vcdo ? `<span class="pill pill-warn">⚠ ${g.vcdo} vencendo</span>` : `<span class="pill pill-success">✓ Em dia</span>`;
+    const pai = `<tr style="cursor:pointer" onclick="toggleEpiColaborador('${g.id}')">
+      <td><span style="display:inline-block;width:14px;color:var(--muted)">${aberto ? '▾' : '▸'}</span> <strong>${_escHtml(g.nome)}</strong></td>
+      <td>${g.itens.length} EPI${g.itens.length === 1 ? '' : 's'}</td>
+      <td style="color:var(--muted)">—</td>
+      <td>${fmtDate(g.ultima)}</td>
+      <td>${g.proxVal ? fmtDate(g.proxVal) : '—'}</td>
+      <td style="color:${cor};font-weight:600">${g.minDias == null ? '—' : g.minDias < 0 ? 'Vencido' : g.minDias + 'd'}</td>
+      <td>${resumo}</td>
+      <td class="flex gap-2" onclick="event.stopPropagation()">
+        <button class="btn btn-sm btn-secondary" title="Ficha / comprovante deste funcionário" onclick="gerarComprovante(${g.id})">🖨️</button>
+        ${temPermissao('epi', 'criar') ? `<button class="btn btn-sm btn-secondary" data-cor="verde" title="Registrar entrega para este funcionário" onclick="novaEntregaColaborador(${g.id})">＋</button>` : ''}
+      </td></tr>`;
+    const filhos = aberto ? g.itens.map(r => {
+      const sc = r.status_calculado || r.status;
+      const st = EPI_STATUS[sc] || { label: sc, pill: 'pill-info' };
+      const dias = r.dias_restantes;
+      const c2 = dias < 0 ? 'var(--danger)' : dias <= 30 ? 'var(--warn)' : 'var(--success)';
+      const fim = ['devolvido', 'extraviado'].includes(sc);
+      return `<tr style="background:rgba(148,163,184,.04)">
+        <td style="padding-left:34px;color:var(--muted)">↳</td>
+        <td>${_escHtml(r.epi_nome)}${(r.quantidade || 1) > 1 ? ` <span style="color:var(--muted);font-size:12px">× ${r.quantidade}</span>` : ''}</td>
+        <td style="color:var(--muted)">${r.epi_categoria || '—'}</td>
+        <td>${fmtDate(r.data_entrega)}</td>
+        <td>${fmtDate(r.data_validade)}</td>
+        <td style="color:${fim ? 'var(--muted)' : c2};font-weight:600">${fim ? '—' : dias < 0 ? 'Vencido' : dias + 'd'}</td>
+        <td><span class="pill ${st.pill}">${st.label}</span></td>
+        <td class="flex gap-2">
+          ${podeEditar ? `<button class="btn btn-sm btn-secondary" title="Renovar / trocar" onclick="renovarEPI(${r.id},${r.colaborador_id},${r.epi_id})">🔄</button>` : ''}
+          ${podeDel ? `<button class="btn btn-sm btn-danger" onclick="deletarEntrega(${r.id})">✕</button>` : ''}
+        </td></tr>`;
+    }).join('') : '';
+    return pai + filhos;
   }).join('');
+}
+
+function toggleEpiColaborador(id) {
+  if (!window._epiExpandidos) window._epiExpandidos = new Set();
+  const k = String(id);
+  if (window._epiExpandidos.has(k)) window._epiExpandidos.delete(k); else window._epiExpandidos.add(k);
+  loadEntregas();
+}
+
+async function novaEntregaColaborador(colId) {
+  await openModalEntrega();
+  document.getElementById('entrega-colaborador').value = colId;
+  await sugerirEPIs(true);
 }
 
 async function loadEPILista() {
   const rows = await api('/epi/epis');
+  window._epiListaCache = rows;
   const tbody = document.getElementById('epi-lista-tbody');
   if(!tbody) return;
   tbody.innerHTML = rows.map(r=>`<tr>
-    <td><strong>${r.nome}</strong></td>
+    <td><strong>${r.nome}</strong>${r.ca ? `<div style="font-size:11px;color:var(--muted)">CA ${_escHtml(r.ca)}</div>` : ''}</td>
     <td><span class="pill pill-info">${r.categoria||'—'}</span></td>
     <td style="color:var(--muted)">${r.descricao||'—'}</td>
     <td><span class="pill ${r.ativo?'pill-success':'pill-danger'}">${r.ativo?'Ativo':'Inativo'}</span></td>
@@ -4452,6 +4705,7 @@ function openModalEPI() {
   document.getElementById('epi-id').value='';
   document.getElementById('epi-nome').value='';
   document.getElementById('epi-descricao').value='';
+  document.getElementById('epi-ca').value='';
   document.getElementById('modal-epi-title').textContent='Cadastrar EPI';
   openModal('modal-epi');
 }
@@ -4461,13 +4715,15 @@ function editEPI(id,nome,cat,desc) {
   document.getElementById('epi-nome').value=nome;
   document.getElementById('epi-categoria').value=cat;
   document.getElementById('epi-descricao').value=desc;
+  const ep = (window._epiListaCache || []).find(x => x.id === id);
+  document.getElementById('epi-ca').value = (ep && ep.ca) || '';
   document.getElementById('modal-epi-title').textContent='Editar EPI';
   openModal('modal-epi');
 }
 
 async function salvarEPI() {
   const id=document.getElementById('epi-id').value;
-  const body={nome:document.getElementById('epi-nome').value,categoria:document.getElementById('epi-categoria').value,descricao:document.getElementById('epi-descricao').value,ativo:1};
+  const body={nome:document.getElementById('epi-nome').value,categoria:document.getElementById('epi-categoria').value,descricao:document.getElementById('epi-descricao').value,ca:document.getElementById('epi-ca').value,ativo:1};
   try {
     if(id) await api('/epi/epis/'+id,'PUT',body);
     else await api('/epi/epis','POST',body);
@@ -4484,56 +4740,110 @@ async function deletarEPI(id) {
   loadEPILista();
 }
 
-async function openModalEntrega() {
-  const [cols,epis] = await Promise.all([api('/colaboradores/'),api('/epi/epis')]);
-  document.getElementById('entrega-colaborador').innerHTML=cols.map(c=>`<option value="${c.id}" data-tipo="${c.tipo}">${c.nome} (${formatTipoColaborador(c.tipo)})</option>`).join('');
-  document.getElementById('entrega-epi').innerHTML=epis.map(e=>`<option value="${e.id}">${e.nome} — ${e.categoria||'—'}</option>`).join('');
-  document.getElementById('entrega-data').value=new Date().toISOString().split('T')[0];
-  document.getElementById('entrega-validade').value='';
-  document.getElementById('entrega-responsavel').value='';
-  document.getElementById('entrega-obs').value='';
-  document.getElementById('entrega-sugestoes').style.display='none';
+// ── Registrar entrega: vários EPIs de uma vez; na entrega inicial os da função vêm marcados ──
+let _entregaEpis = [], _entregaFuncaoIds = new Set();
+async function openModalEntrega(preMarcar) {
+  const [cols, epis] = await Promise.all([api('/colaboradores/'), api('/epi/epis')]);
+  _entregaEpis = epis;
+  const selCol = document.getElementById('entrega-colaborador');
+  selCol.innerHTML = cols.map(c => `<option value="${c.id}" data-tipo="${c.tipo}" data-cargo="${_escHtml(c.cargo || '')}">${c.nome} (${formatTipoColaborador(c.tipo)}${c.cargo ? ' · ' + _escHtml(c.cargo) : ''})</option>`).join('');
+  const filtro = document.getElementById('epi-filtro-col');
+  if (filtro && filtro.value && cols.some(c => String(c.id) === filtro.value)) selCol.value = filtro.value;
+  document.getElementById('entrega-data').value = new Date().toISOString().split('T')[0];
+  document.getElementById('entrega-validade').value = '';
+  document.getElementById('entrega-responsavel').value = '';
+  document.getElementById('entrega-obs').value = '';
+  document.getElementById('entrega-motivo').value = 'Entrega inicial';
+  document.getElementById('entrega-epi-busca').value = '';
+  document.getElementById('entrega-sugestoes').style.display = 'none';
+  _entregaRender();
   openModal('modal-entrega-epi');
+  if (preMarcar) { _entregaLimpar(); preMarcar.forEach(id => { const ck = document.querySelector(`#entrega-epis-lista input[data-epi="${id}"]`); if (ck) ck.checked = true; }); _entregaContar(); await sugerirEPIs(false); }
+  else await sugerirEPIs(true);
+}
+function _entregaRender() {
+  const box = document.getElementById('entrega-epis-lista');
+  box.innerHTML = _entregaEpis.map(e => `
+    <label class="entrega-epi-row" data-nome="${_escHtml((e.nome + ' ' + (e.categoria || '')).toLowerCase())}" style="display:flex;align-items:center;gap:10px;padding:6px 2px;border-bottom:1px solid var(--border);cursor:pointer">
+      <input type="checkbox" data-epi="${e.id}" onchange="_entregaContar()" style="width:18px;height:18px;flex-shrink:0">
+      <span style="flex:1"><b>${_escHtml(e.nome)}</b> <span style="color:var(--muted);font-size:12px">${_escHtml(e.categoria || '')}${e.ca ? ' · CA ' + _escHtml(e.ca) : ''}</span>
+        <span class="entrega-tag-funcao" data-epi="${e.id}" style="display:none;font-size:11px;color:var(--accent);margin-left:4px">★ da função</span></span>
+      <span style="font-size:12px;color:var(--muted)">Qtd</span>
+      <input type="number" min="1" value="1" data-qtd="${e.id}" style="width:64px;height:32px" onclick="event.stopPropagation()">
+    </label>`).join('') || '<div style="padding:10px;color:var(--muted)">Nenhum EPI cadastrado.</div>';
+  _entregaContar();
+}
+function _entregaFiltrar() {
+  const t = document.getElementById('entrega-epi-busca').value.toLowerCase().trim();
+  document.querySelectorAll('#entrega-epis-lista .entrega-epi-row').forEach(r => { r.style.display = !t || r.dataset.nome.includes(t) ? 'flex' : 'none'; });
+}
+function _entregaContar() {
+  const n = document.querySelectorAll('#entrega-epis-lista input[data-epi]:checked').length;
+  document.getElementById('entrega-epis-contador').textContent = n ? `— ${n} marcado(s)` : '';
+}
+function _entregaLimpar() { document.querySelectorAll('#entrega-epis-lista input[data-epi]').forEach(c => c.checked = false); _entregaContar(); }
+function _entregaMarcarFuncao(avisar) {
+  if (!_entregaFuncaoIds.size) { if (avisar) showAlert('Nenhum EPI cadastrado para a função deste funcionário (veja "EPIs por Função")', 'danger'); return; }
+  _entregaFuncaoIds.forEach(id => { const ck = document.querySelector(`#entrega-epis-lista input[data-epi="${id}"]`); if (ck) ck.checked = true; });
+  _entregaContar();
+}
+function _entregaMotivoMudou() {
+  const m = document.getElementById('entrega-motivo').value;
+  if (m === 'Entrega inicial' || m === 'Novo colaborador') _entregaMarcarFuncao(false);
+}
+async function sugerirEPIs(autoMarcar) {
+  const sel = document.getElementById('entrega-colaborador').selectedOptions[0];
+  const tipo = sel?.getAttribute('data-tipo') || '';
+  const cargo = sel?.getAttribute('data-cargo') || '';
+  _entregaFuncaoIds = new Set();
+  document.querySelectorAll('.entrega-tag-funcao').forEach(t => t.style.display = 'none');
+  // EPIs por Função: procura pelo cargo do cadastro completo e, se não achar, pelo tipo
+  for (const f of [cargo, tipo].filter(Boolean)) {
+    try { (await api('/epi/epis-por-funcao/' + encodeURIComponent(f))).forEach(e => _entregaFuncaoIds.add(e.id)); } catch (e) {}
+    if (_entregaFuncaoIds.size) break;
+  }
+  _entregaFuncaoIds.forEach(id => { const t = document.querySelector(`.entrega-tag-funcao[data-epi="${id}"]`); if (t) t.style.display = ''; });
+  const m = document.getElementById('entrega-motivo').value;
+  if (autoMarcar !== false && (m === 'Entrega inicial' || m === 'Novo colaborador')) { _entregaLimpar(); _entregaMarcarFuncao(false); }
 }
 
-async function sugerirEPIs() {
-  const sel=document.getElementById('entrega-colaborador').selectedOptions[0];
-  const tipo=sel?.getAttribute('data-tipo')||'';
-  if(!tipo) return;
-  try {
-    const epis=await api('/epi/epis-por-funcao/'+encodeURIComponent(tipo));
-    if(epis.length){
-      document.getElementById('entrega-sugestoes').style.display='';
-      document.getElementById('entrega-sugestoes-lista').textContent=epis.map(e=>e.nome).join(', ');
-    } else document.getElementById('entrega-sugestoes').style.display='none';
-  } catch(e){}
-}
-
-async function salvarEntrega() {
-  const body={
-    colaborador_id:+document.getElementById('entrega-colaborador').value,
-    epi_id:+document.getElementById('entrega-epi').value,
-    data_entrega:document.getElementById('entrega-data').value,
-    data_validade:document.getElementById('entrega-validade').value,
-    motivo:document.getElementById('entrega-motivo').value,
-    responsavel:document.getElementById('entrega-responsavel').value,
-    observacao:document.getElementById('entrega-obs').value
+async function salvarEntrega(imprimir) {
+  const colId = +document.getElementById('entrega-colaborador').value;
+  const marcados = [...document.querySelectorAll('#entrega-epis-lista input[data-epi]:checked')];
+  const base = {
+    colaborador_id: colId,
+    data_entrega: document.getElementById('entrega-data').value,
+    data_validade: document.getElementById('entrega-validade').value,
+    motivo: document.getElementById('entrega-motivo').value,
+    responsavel: document.getElementById('entrega-responsavel').value,
+    observacao: document.getElementById('entrega-obs').value
   };
-  if(!body.data_validade){showAlert('Informe a data de validade','danger');return;}
+  if (!marcados.length) { showAlert('Marque pelo menos um EPI', 'danger'); return; }
+  if (!base.data_validade) { showAlert('Informe a data de validade', 'danger'); return; }
+  let ok = 0;
   try {
-    await api('/epi/entregas','POST',body);
-    showAlert('Entrega registrada!');
-    closeModal('modal-entrega-epi');
-    loadEntregas();
-    checkAlertasEPI();
-  } catch(e){showAlert(e.message,'danger');}
+    for (const ck of marcados) {
+      const id = +ck.dataset.epi;
+      const q = parseInt((document.querySelector(`#entrega-epis-lista input[data-qtd="${id}"]`) || {}).value, 10);
+      await api('/epi/entregas', 'POST', { ...base, epi_id: id, quantidade: q > 0 ? q : 1 });
+      ok++;
+    }
+  } catch (e) { showAlert(`${ok} EPI(s) registrados; erro no próximo: ${e.message}`, 'danger'); loadEntregas(); return; }
+  showAlert(ok === 1 ? 'Entrega registrada!' : `${ok} EPIs registrados!`);
+  closeModal('modal-entrega-epi');
+  loadEntregas();
+  checkAlertasEPI();
+  if (imprimir) gerarFichaEPI({ colId, incluirEntregas: true });
 }
 
 async function renovarEPI(id,colId,epiId) {
   await openModalEntrega();
   document.getElementById('entrega-colaborador').value=colId;
-  document.getElementById('entrega-epi').value=epiId;
   document.getElementById('entrega-motivo').value='Troca periódica';
+  await sugerirEPIs(false);
+  _entregaLimpar();
+  const ck = document.querySelector(`#entrega-epis-lista input[data-epi="${epiId}"]`); if (ck) ck.checked = true;
+  _entregaContar();
 }
 
 async function deletarEntrega(id) {
@@ -4543,7 +4853,7 @@ async function deletarEntrega(id) {
   loadEntregas();
 }
 
-async function gerarComprovante(colaboradorId = null) {
+async function _gerarComprovanteAntigo(colaboradorId = null) {
   let colId = colaboradorId || document.getElementById('epi-filtro-col')?.value || '';
 
   if (!colId) {
@@ -4670,8 +4980,8 @@ function imprimirComprovante() {
 
 // ─── PEDIDOS ──────────────────────────────────────────────────────────────────
 
-const STATUS_LABEL_PED={aberto:'📋 Aberto',em_producao:'🏭 Em produção',produzido:'✅ Produzido',enviado:'🚚 Enviado',entregue:'📦 Entregue'};
-const STATUS_PILL_PED={aberto:'pill-info',em_producao:'pill-warn',produzido:'pill-success',enviado:'pill-info',entregue:'pill-success'};
+const STATUS_LABEL_PED={aberto:'📋 Aberto',em_producao:'🏭 Em produção',produzido:'✅ Produzido',em_estoque:'🏷️ Em estoque do cliente',aguardando_nf:'🧾 Aguardando NF',aguardando_retirada:'🙋 Aguardando retirada',enviado:'🚚 Enviado',retirado:'✅ Retirado',entregue:'📦 Entregue'};
+const STATUS_PILL_PED={aberto:'pill-info',em_producao:'pill-warn',produzido:'pill-success',em_estoque:'pill-info',aguardando_nf:'pill-warn',aguardando_retirada:'pill-warn',enviado:'pill-info',retirado:'pill-success',entregue:'pill-success'};
 const STATUS_NEXT_PED={aberto:'em_producao',em_producao:'produzido',produzido:null,entregue:null};
 const STATUS_NEXT_LABEL_PED={aberto:'→ Iniciar',em_producao:'→ Produzido',produzido:null,entregue:null};
 // Considera o item como produzido pela quantidade real, não só pelo campo status (evita divergência)
@@ -4679,7 +4989,7 @@ const _itemProduzido = i => (((i.qtd_produzida||0) >= i.quantidade) && i.quantid
 const _itemStatusEf = i => i.status==='entregue' ? 'produzido' : (_itemProduzido(i) ? 'produzido' : (((i.qtd_produzida||0)>0 || i.status==='em_producao') ? 'em_producao' : 'aberto'));
 
 function switchPedidosTab(tab) {
-  ['fila','programacao','pedidos','clientes','transportadora'].forEach(t=>{
+  ['fila','programacao','pedidos','clientes','transportadora','acompanhamento','sac'].forEach(t=>{
     const el=document.getElementById('ped-tab-'+t);
     const btn=document.getElementById('ptab-'+t);
     if(el) el.style.display=t===tab?'':'none';
@@ -4688,65 +4998,374 @@ function switchPedidosTab(tab) {
   if(tab==='fila') loadFila();
   if(tab==='pedidos') loadPedidos();
   if(tab==='clientes') loadClientes();
+  if(tab==='acompanhamento') loadAcompanhamento();
+  if(tab==='sac' && window.sacCarregar) window.sacCarregar();
   if(tab==='transportadora') {
     switchTranspTab('fila');
     loadTransportadora();
   }
 }
 
-async function loadTransportadora() {
-  const filtro = document.getElementById('ped-transp-filtro')?.value || 'a_despachar';
-  const busca = (document.getElementById('ped-transp-busca')?.value || '').trim().toLowerCase();
-  let rows = await api('/pedidos/');
-  const st = p => p.status_efetivo || p.status;
-  let lista;
-  if (filtro === 'a_despachar') lista = rows.filter(p => st(p) === 'produzido');
-  else if (filtro === 'enviado') lista = rows.filter(p => st(p) === 'enviado');
-  else if (filtro === 'entregue') lista = rows.filter(p => st(p) === 'entregue');
-  else lista = rows.filter(p => ['enviado','entregue'].includes(st(p)));
-  if (busca) lista = lista.filter(p => (p.numero_pedido || '').toLowerCase().includes(busca));
-  lista.sort((a,b) => (a.dias_restantes||99) - (b.dias_restantes||99));
+// Selo de tempo parado na etapa: verde até 1 dia, amarelo 2–3, vermelho 4+
+let _prazosParados = { amarelo: 2, vermelho: 4 };
+async function _carregarPrazosParados() {
+  try { _prazosParados = await api('/pedidos/prazos-parados'); } catch (e) {}
+  return _prazosParados;
+}
+function _seloDiasEtapa(dias) {
+  const n = Math.max(0, Number(dias) || 0);
+  let bg = 'rgba(16,185,129,.15)', cor = 'var(--success)';
+  if (n >= _prazosParados.vermelho) { bg = 'rgba(239,68,68,.15)'; cor = 'var(--danger)'; }
+  else if (n >= _prazosParados.amarelo) { bg = 'rgba(240,180,41,.15)'; cor = 'var(--accent)'; }
+  const txt = n === 0 ? 'hoje' : n === 1 ? '1 dia' : n + ' dias';
+  return `<span style="display:inline-flex;align-items:center;gap:6px;background:${bg};color:${cor};border-radius:12px;padding:3px 10px;font-size:12px;font-weight:700;white-space:nowrap"><span style="width:7px;height:7px;border-radius:4px;background:${cor}"></span>${txt}</span>`;
+}
+function _diasDesde(s) {
+  if (!s) return 0;
+  const d = new Date(String(s).replace(' ', 'T'));
+  if (isNaN(d)) return 0;
+  return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000));
+}
 
+async function loadTransportadora() {
+  const sel = document.getElementById('ped-transp-filtro');
+  const ehGestor = window.usuarioLogado && window.usuarioLogado.role === 'gestor';
+  // "Aguardando vendedor" só para o Gestor: a Expedição só vê o que o vendedor liberou
+  const optVend = sel ? sel.querySelector('option[value="aguardando_vendedor"]') : null;
+  if (optVend) optVend.hidden = !ehGestor;
+  let filtro = sel?.value || 'pendentes';
+  if (filtro === 'aguardando_vendedor' && !ehGestor) { filtro = 'pendentes'; if (sel) sel.value = filtro; }
+  const busca = (document.getElementById('ped-transp-busca')?.value || '').trim().toLowerCase();
+  await _carregarPrazosParados();
+  let rows = await api('/pedidos/');
+  try { _remessasCache = (await api('/remessas/fila')) || []; } catch (e) { _remessasCache = []; }
+  const st = p => p.status_efetivo || p.status;
+  const mapa = {
+    pendentes: ['aguardando_nf', 'aguardando_retirada'],
+    aguardando_nf: ['aguardando_nf'],
+    aguardando_retirada: ['aguardando_retirada'],
+    aguardando_vendedor: ['produzido'],
+    enviado: ['enviado'],
+    retirado: ['retirado'],
+    entregue: ['entregue'],
+    todos: ['enviado', 'retirado', 'entregue'],
+  };
+  // "Aguardando vendedor" = o mesmo que o vendedor vê: status gravado Produzido e lançado
+  // a partir da data de corte do Portal do Vendedor (pedidos antigos ficam de fora)
+  const desdeVend = (_prazosParados && _prazosParados.mostrar_desde) || '';
+  const aguardVend = p => p.status === 'produzido' && (!desdeVend || String(p.created_at || '').slice(0, 10) >= desdeVend);
+  // Com algo digitado na busca, procura em TODOS os pedidos (qualquer status)
+  // Separação/embalagem: produzido com revenda por separar ou item sem caixa informada — é o Estoque/Expedição quem resolve
+  const precisaSep = p => p.status === 'produzido' && ((p.revenda_pendentes || 0) > 0 || (p.embalagem_pendentes || 0) > 0)
+    && (!desdeVend || String(p.created_at || '').slice(0, 10) >= desdeVend);
+  let lista = busca ? rows.slice()
+    : filtro === 'aguardando_vendedor' ? rows.filter(aguardVend)
+    : filtro === 'separacao' ? rows.filter(precisaSep)
+    : rows.filter(p => (mapa[filtro] || mapa.pendentes).includes(st(p)) || (filtro === 'pendentes' && precisaSep(p)));
+  if (busca) lista = lista.filter(p =>
+    String(p.numero_pedido || '').toLowerCase().includes(busca) ||
+    String(p.cliente_nome || '').toLowerCase().includes(busca) ||
+    String(p.vendedor_usuario_nome || p.vendedor || '').toLowerCase().includes(busca));
+  // Pendentes: mais antigos na etapa primeiro. Concluídos: mais recentes primeiro.
+  if (['enviado', 'retirado', 'entregue', 'todos'].includes(filtro)) lista.sort((a, b) => String(b.status_desde || '').localeCompare(String(a.status_desde || '')));
+  else lista.sort((a, b) => String(a.status_desde || '').localeCompare(String(b.status_desde || '')));
+
+  // Remessas parciais entram na mesma lista (linha própria, com a NF da remessa)
+  const mapaRem = { pendentes: ['aguardando_nf', 'aguardando_retirada'], aguardando_vendedor: ['aguardando_cliente'], aguardando_nf: ['aguardando_nf'], aguardando_retirada: ['aguardando_retirada'], enviado: ['enviado'],
+                    retirado: ['retirado'], todos: ['enviado', 'retirado'] };
+  let listaRem = busca
+    ? _remessasCache.filter(r => (String(r.numero_pedido) + ' ' + (r.cliente_nome || '') + ' ' + (r.vendedor_usuario_nome || r.vendedor || '') + ' ' + (r.nota_fiscal || '')).toLowerCase().includes(busca))
+    : _remessasCache.filter(r => (mapaRem[filtro] || []).includes(r.status));
+
+  _expVerificarChegadas(rows, _remessasCache);
   const resumo = document.getElementById('ped-transp-resumo');
   if (resumo) {
-    const aDesp = rows.filter(p => st(p) === 'produzido').length;
-    const emTransito = rows.filter(p => st(p) === 'enviado').length;
-    resumo.innerHTML = `
-      <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 14px;font-size:13px">📦 <strong>${aDesp}</strong> a despachar</div>
-      <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 14px;font-size:13px">🚚 <strong>${emTransito}</strong> em trânsito</div>`;
+    const n = s2 => rows.filter(p => st(p) === s2).length + _remessasCache.filter(r => r.status === s2).length;
+    const chip = (txt, qtd, alvo, cor) => `<button type="button" onclick="document.getElementById('ped-transp-filtro').value='${alvo}';loadTransportadora()" style="background:var(--surface2);border:1px solid ${filtro === alvo ? 'var(--accent)' : 'var(--border)'};border-radius:8px;padding:8px 12px;font-size:13px;color:var(--text);cursor:pointer;white-space:nowrap">${txt} <strong style="color:${cor}">${qtd}</strong></button>`;
+    const nSep = rows.filter(precisaSep).length;
+    resumo.innerHTML = chip('📋 Todos pendentes', n('aguardando_nf') + n('aguardando_retirada') + nSep, 'pendentes', 'var(--accent)')
+      + chip('📦 Separação / embalagem', nSep, 'separacao', nSep ? 'var(--warn)' : 'var(--muted)')
+      + chip('🧾 Aguardando NF', n('aguardando_nf'), 'aguardando_nf', 'var(--accent)')
+      + chip('🙋 Aguardando retirada', n('aguardando_retirada'), 'aguardando_retirada', 'var(--accent)')
+      + (ehGestor ? chip('⏳ Aguardando vendedor/cliente', rows.filter(aguardVend).length + _remessasCache.filter(r => r.status === 'aguardando_cliente').length, 'aguardando_vendedor', 'var(--danger)') : '')
+      + (ehGestor ? `<button type="button" onclick="abrirLimpezaPedidos()" title="Marcar em lote como entregues os pedidos antigos parados no meio do fluxo" style="background:none;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap">🧹 Limpeza</button>` : '')
+      + `<button type="button" id="exp-som-btn" onclick="_expAlternarSom()" title="Tocar um som quando chegar pedido para NF/retirada" style="background:none;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap">${_expSomLigado() ? '🔔 Som ligado' : '🔕 Som desligado'}</button>`;
   }
 
   const tbody = document.getElementById('ped-transp-tbody');
   if (!tbody) return;
-  if (!lista.length) { tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px">Nenhum pedido nesta visão</td></tr>'; return; }
+  if (!lista.length && !listaRem.length) { tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px">Nenhum pedido nesta visão</td></tr>'; return; }
+  const podeDespachar = temPermissao('expedicao', 'despachar');
   tbody.innerHTML = lista.map(p => {
-    const s = st(p);
+    const s2 = st(p);
+    const revPend = p.revenda_pendentes || 0;
+    const btnRevenda = `<button class="btn btn-sm btn-secondary" style="color:var(--warn);border-color:var(--warn)" title="Separe as tampas/revenda antes de concluir" onclick="verDetalhesPedido(${p.id})">⚠ Separar ${revPend} revenda</button>`;
     let acoes = '';
-    if (s === 'produzido' && temPermissao('pedidos','editar')) {
-      const revPend = p.revenda_pendentes || 0;
-      if (revPend > 0) {
-        acoes = `<button class="btn btn-sm btn-secondary" style="color:var(--warn);border-color:var(--warn)" title="Separe as tampas/revenda antes de liberar para a transportadora" onclick="verDetalhesPedido(${p.id})">⚠ Separar ${revPend} revenda</button>`;
-      } else {
-        acoes = `<button class="btn btn-sm btn-primary" onclick="abrirDespacho(${p.id})">📦 Despachar</button> <button class="btn btn-sm btn-secondary" onclick="confirmarEntrega(${p.id})">✓ Entregue</button>`;
-      }
-    } else if (s === 'enviado' && temPermissao('pedidos','editar')) {
+    const embPend = p.status === 'produzido' ? (p.embalagem_pendentes || 0) : 0;
+    const podeCaixa = ehGestor || temPermissao('expedicao', 'despachar') || temPermissao('estoque', 'movimentar');
+    if (precisaSep(p) && !(s2 === 'produzido' && ehGestor && filtro === 'aguardando_vendedor')) {
+      acoes = (revPend > 0 ? btnRevenda + ' ' : '')
+        + (embPend > 0 ? (podeCaixa ? `<button class="btn btn-sm" style="background:rgba(59,130,246,.16);border:1px solid #3b82f6;color:#8fb8ff;font-weight:700" title="Produto sem embalagem cadastrada: lance as caixas (medidas e peso) para o vendedor poder cotar o frete" onclick="abrirCotacaoPedido(${p.id})">📐 Informar embalagem (${embPend})</button>`
+                                    : `<span style="font-size:12px;color:var(--warn)">📐 ${embPend} item(ns) sem embalagem</span>`) : '');
+    } else if (s2 === 'aguardando_nf' && podeDespachar) {
+      acoes = revPend > 0 ? btnRevenda : `<button class="btn btn-sm btn-primary" onclick="abrirDespacho(${p.id})">📦 Lançar NF e despachar</button>`;
+    } else if (s2 === 'aguardando_retirada' && podeDespachar) {
+      acoes = revPend > 0 ? btnRevenda : `<button class="btn btn-sm btn-primary" onclick="abrirRetirada(${p.id})">✅ Lançar NF e registrar retirada</button>`;
+    } else if (s2 === 'produzido' && ehGestor && p.cotacao_enviada_em) {
+      acoes = `<button class="btn btn-sm btn-primary" title="O cliente aprovou o frete cotado: vai para a fila da Expedição" onclick="autorizarFreteGestor('pedido', ${p.id}, '${_escHtml(p.numero_pedido)}')">✅ Cliente autorizou</button> <button class="btn btn-sm btn-secondary" title="Pedido que já saiu por fora do sistema" onclick="marcarJaEntregue(${p.id}, '${_escHtml(p.numero_pedido)}')">✓ Já entregue</button>`;
+    } else if (s2 === 'produzido' && ehGestor) {
+      acoes = `<span style="font-size:12px;color:var(--muted)">aguardando o vendedor</span> <button class="btn btn-sm btn-secondary" title="Exceção do Gestor: despachar sem o vendedor ter definido o frete" onclick="abrirDespacho(${p.id})">📦 Despachar direto</button> <button class="btn btn-sm btn-secondary" title="Pedido que já saiu por fora do sistema: tira da lista marcando como entregue" onclick="marcarJaEntregue(${p.id}, '${_escHtml(p.numero_pedido)}')">✓ Já entregue</button>`;
+    } else if (s2 === 'enviado' && podeDespachar) {
       acoes = `<button class="btn btn-sm btn-secondary" onclick="verProdutosEnviados(${p.id})">👁 Produtos</button> <button class="btn btn-sm btn-secondary" onclick="abrirDespacho(${p.id})">✏️</button> <button class="btn btn-sm btn-primary" onclick="confirmarEntrega(${p.id})">✓ Entregue</button>`;
+    } else if (['enviado', 'retirado', 'entregue'].includes(s2)) {
+      acoes = `<button class="btn btn-sm btn-secondary" onclick="verProdutosEnviados(${p.id})">👁 Produtos</button>`;
+    } else {
+      acoes = `<button class="btn btn-sm btn-secondary" onclick="verDetalhesPedido(${p.id})">👁 Ver</button>`;
     }
+    // Gestor: tirar do sistema pedido que já saiu por fora (enquanto nem todos usam o fluxo)
+    if (ehGestor && _podeMarcarEntregue(s2) && s2 !== 'produzido' && s2 !== 'enviado') {
+      acoes += ` <button class="btn btn-sm btn-secondary" title="Pedido que já saiu por fora do sistema" onclick="marcarJaEntregue(${p.id}, '${_escHtml(p.numero_pedido)}')">✓ Já entregue</button>`;
+    }
+    const pendente = ['aguardando_nf', 'aguardando_retirada', 'produzido'].includes(s2);
+    let previsao = '—';
+    if (s2 === 'aguardando_retirada') previsao = p.retirada_prevista ? fmtDate(p.retirada_prevista) : '—';
+    else if (p.previsao_entrega) previsao = fmtDate(p.previsao_entrega);
+    const obsV = p.obs_vendedor ? `<div style="font-size:11px;color:var(--muted);max-width:240px" title="Observação do vendedor">💬 ${_escHtml(p.obs_vendedor)}</div>` : '';
     return `<tr>
-      <td><strong>${p.numero_pedido}</strong></td>
-      <td>${p.cliente_nome||'—'}</td>
-      <td>${p.transportadora||'—'}</td>
-      <td>${p.nota_fiscal||'—'}</td>
-      <td>${p.rastreio||'—'}</td>
-      <td>${p.volumes||'—'}</td>
-      <td>${p.data_despacho?fmtDate(p.data_despacho):'—'}</td>
-      <td>${fmtBRL(p.frete_pago || 0)}</td>
-      <td><span class="pill ${STATUS_PILL_PED[s]}">${STATUS_LABEL_PED[s]}</span></td>
-      <td class="flex gap-2">${acoes}</td>
+      <td style="white-space:nowrap"><strong>${p.numero_pedido}</strong>${_seloNovo(p)}</td>
+      <td>${p.cliente_nome||'—'}${obsV}</td>
+      <td>${_escHtml(p.vendedor_usuario_nome || p.vendedor || '—')}</td>
+      <td>${s2 === 'aguardando_retirada' ? '<span style="color:var(--muted)">Cliente retira</span>' : _escHtml(p.transportadora || '—') + (p.cotacao_numero ? `<div style="font-size:11px;color:var(--muted)">cotação nº ${_escHtml(p.cotacao_numero)}</div>` : '')}</td>
+      <td>${s2 === 'aguardando_retirada' ? '—' : fmtBRL(p.frete || 0)}</td>
+      <td>${previsao}</td>
+      <td style="white-space:nowrap">${p.nota_fiscal||'—'}${_nfPdfLink(p)}</td>
+      <td>${pendente ? _seloDiasEtapa(_diasDesde(p.status_desde)) : (p.data_despacho ? fmtDate(p.data_despacho) : '—')}</td>
+      <td>${(() => {
+        if (precisaSep(p)) return `<span class="pill pill-warn" title="O vendedor só consegue cotar o frete depois disso">📦 ${(p.revenda_pendentes || 0) > 0 && (p.embalagem_pendentes || 0) > 0 ? 'Separar revenda + embalagem' : (p.revenda_pendentes || 0) > 0 ? 'Separar revenda' : 'Informar embalagem'}</span>`;
+        if (s2 !== 'produzido') return `<span class="pill ${STATUS_PILL_PED[s2]}">${STATUS_LABEL_PED[s2]}</span>`;
+        if (!p.cotacao_enviada_em) return '<span class="pill pill-danger">⏳ Aguardando vendedor</span>';
+        const dc = _diasDesde(p.cotacao_enviada_em), lim = Number((_prazosParados || {}).cotacao_vencida) || 3;
+        return dc >= lim ? `<span class="pill pill-danger" title="Cotação enviada há ${dc} dias sem o cliente autorizar">📨 Cotação vencida · ${dc} dias</span>`
+                         : '<span class="pill pill-warn">📨 Cotação enviada · aguardando cliente</span>';
+      })()}</td>
+      <td class="flex gap-2" style="flex-wrap:wrap">${acoes}</td>
     </tr>`;
-  }).join('');
+  }).join('') + listaRem.map(r => _linhaRemessaExpedicao(r)).join('');
 }
 window.loadTransportadora = loadTransportadora;
+
+// Selo "NOVO": primeiro pedido do cliente no sistema (some a partir do segundo pedido)
+function _seloNovo(p) {
+  return Number(p && p.cliente_novo) ? ' <span title="Cliente novo: primeiro pedido dele" style="display:inline-block;margin-left:4px;background:#14b8a6;color:#04201d;font-size:10px;font-weight:800;letter-spacing:.6px;border-radius:6px;padding:2px 6px;vertical-align:middle;line-height:1.3">NOVO</span>' : '';
+}
+window._seloNovo = _seloNovo;
+
+// Gestor autoriza o frete no lugar do vendedor (ex.: cliente ligou direto na empresa)
+async function autorizarFreteGestor(tipo, id, rotulo) {
+  if (!confirm(`O cliente autorizou o frete de ${rotulo}?\n\nVai para a fila da Expedição (aguardando NF).`)) return;
+  try {
+    const r = await api(tipo === 'remessa' ? '/remessas/' + id + '/autorizar' : '/pedidos/' + id + '/autorizar-cotacao', 'POST');
+    showAlert(r.mensagem);
+    loadTransportadora();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.autorizarFreteGestor = autorizarFreteGestor;
+
+// ─── EXPEDIÇÃO: ATUALIZAÇÃO AUTOMÁTICA + AVISO DE CHEGADA ────────────────────
+// A cada 30 s, com a fila da Expedição na tela, recarrega a lista sozinha.
+// Se chegou pedido/remessa novo para NF ou retirada, toca um som e mostra um aviso.
+// Com uma janela aberta (despacho, detalhes...), só confere as chegadas, sem redesenhar.
+let _expConhecidas = null, _expAudio = null, _expAtualizando = false, _expNaoVistas = 0;
+const _expTituloOriginal = document.title;
+function _expSomLigado() { try { return localStorage.getItem('exp_som') !== '0'; } catch (e) { return true; } }
+function _expAlternarSom() {
+  const ligar = !_expSomLigado();
+  try { localStorage.setItem('exp_som', ligar ? '1' : '0'); } catch (e) {}
+  const b = document.getElementById('exp-som-btn');
+  if (b) b.textContent = ligar ? '🔔 Som ligado' : '🔕 Som desligado';
+  if (ligar) _expTocarSom();
+}
+window._expAlternarSom = _expAlternarSom;
+function _expTocarSom() {
+  try {
+    if (!_expAudio) _expAudio = new (window.AudioContext || window.webkitAudioContext)();
+    if (_expAudio.state === 'suspended') _expAudio.resume();
+    const t0 = _expAudio.currentTime;
+    [[880, 0], [1320, 0.18]].forEach(([f, d]) => {
+      const o = _expAudio.createOscillator(), g = _expAudio.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t0 + d);
+      g.gain.exponentialRampToValueAtTime(0.35, t0 + d + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.45);
+      o.connect(g); g.connect(_expAudio.destination);
+      o.start(t0 + d); o.stop(t0 + d + 0.5);
+    });
+  } catch (e) {}
+}
+// O navegador só libera som depois do primeiro clique na página
+document.addEventListener('click', () => { try { if (!_expAudio) _expAudio = new (window.AudioContext || window.webkitAudioContext)(); if (_expAudio.state === 'suspended') _expAudio.resume(); } catch (e) {} }, { once: true });
+function _expVerificarChegadas(rows, rems) {
+  const pend = ['aguardando_nf', 'aguardando_retirada'];
+  const st = p => p.status_efetivo || p.status;
+  const mapa = new Map();
+  (rows || []).filter(p => pend.includes(st(p))).forEach(p => mapa.set('p' + p.id + st(p), `Pedido ${p.numero_pedido} — ${p.cliente_nome || ''} (${st(p) === 'aguardando_nf' ? 'aguardando NF' : 'aguardando retirada'})`));
+  (rows || []).filter(p => p.status === 'produzido' && ((p.revenda_pendentes || 0) > 0 || (p.embalagem_pendentes || 0) > 0))
+    .forEach(p => mapa.set('s' + p.id, `Pedido ${p.numero_pedido} — ${p.cliente_nome || ''} (${(p.embalagem_pendentes || 0) > 0 ? 'informar embalagem' : 'separar revenda'})`));
+  (rems || []).filter(r => pend.includes(r.status)).forEach(r => mapa.set('r' + r.id + r.status, `Remessa ${r.numero_pedido}${r.numero ? '/' + r.numero : ''} — ${r.cliente_nome || ''}`));
+  if (_expConhecidas === null) { _expConhecidas = new Set(mapa.keys()); return; }   // 1ª carga: só memoriza
+  const novos = [...mapa.keys()].filter(k => !_expConhecidas.has(k));
+  _expConhecidas = new Set(mapa.keys());
+  if (!novos.length) return;
+  if (_expSomLigado()) _expTocarSom();
+  const linhas = novos.map(k => mapa.get(k));
+  showAlert('🔔 Chegou para a Expedição: ' + linhas.slice(0, 3).join(' · ') + (linhas.length > 3 ? ` (+${linhas.length - 3})` : ''));
+  if (document.hidden) { _expNaoVistas += novos.length; document.title = `(${_expNaoVistas}) 🔔 ${_expTituloOriginal}`; }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && _expNaoVistas) { _expNaoVistas = 0; document.title = _expTituloOriginal; }
+  if (!document.hidden) _expAtualizarFila();
+});
+async function _expAtualizarFila() {
+  const tb = document.getElementById('ped-transp-tbody');
+  if (!tb || !tb.offsetParent) return;          // fila da Expedição não está na tela
+  if (_expAtualizando || !window.usuarioLogado) return;
+  _expAtualizando = true;
+  try {
+    const modalAberto = !!document.querySelector('.modal-overlay.open');
+    const digitando = document.activeElement && document.activeElement.id === 'ped-transp-busca';
+    if (modalAberto || digitando) {
+      const rows = await api('/pedidos/');
+      let rems = []; try { rems = (await api('/remessas/fila')) || []; } catch (e) {}
+      _expVerificarChegadas(rows, rems);
+    } else {
+      const y = window.scrollY;
+      await loadTransportadora();
+      window.scrollTo(0, y);
+    }
+  } catch (e) {
+  } finally { _expAtualizando = false; }
+}
+setInterval(_expAtualizarFila, 30000);
+
+// ─── REMESSAS PARCIAIS (Expedição) ───────────────────────────────────────────
+let _remessasCache = [];
+const _ST_REMESSA = { aguardando_cliente: '📨 Aguardando cliente autorizar', aguardando_nf: '🧾 Aguardando NF', aguardando_retirada: '🙋 Aguardando retirada', enviado: '🚚 Enviada', retirado: '✅ Retirada' };
+function _linhaRemessaExpedicao(r) {
+  const podeDesp = temPermissao('expedicao', 'despachar');
+  const podeDesf = temPermissao('expedicao', 'desfazer');
+  const pend = ['aguardando_cliente', 'aguardando_nf', 'aguardando_retirada'].includes(r.status);
+  let acoes = '';
+  if (r.status === 'aguardando_cliente') acoes = _ehGestorLogado() ? `<button class="btn btn-sm btn-primary" title="O cliente aprovou o frete: a remessa vai para a fila da Expedição" onclick="autorizarFreteGestor('remessa', ${r.id}, '${_escHtml(r.numero_pedido)} / remessa ${r.numero}')">✅ Cliente autorizou</button>` : '<span style="font-size:12px;color:var(--muted)">aguardando o cliente</span>';
+  else if (r.status === 'aguardando_nf' && podeDesp) acoes = `<button class="btn btn-sm btn-primary" onclick="abrirDespachoRemessa(${r.id})">📦 Lançar NF e despachar</button>`;
+  else if (r.status === 'aguardando_retirada' && podeDesp) acoes = `<button class="btn btn-sm btn-primary" onclick="abrirRetiradaRemessa(${r.id})">✅ Lançar NF e registrar retirada</button>`;
+  else if (r.status === 'enviado') acoes = (podeDesp ? `<button class="btn btn-sm btn-secondary" title="Editar o envio" onclick="abrirDespachoRemessa(${r.id})">✏️</button> ` : '') + (podeDesf ? `<button class="btn btn-sm btn-secondary" onclick="desfazerRemessa(${r.id})">↺ Desfazer</button>` : '');
+  else if (r.status === 'retirado' && podeDesf) acoes = `<button class="btn btn-sm btn-secondary" onclick="desfazerRemessa(${r.id})">↺ Desfazer</button>`;
+  const itens = (r.itens || []).map(i => `${fmtNum(i.quantidade)} ${_escHtml(i.descricao || '')}`).join('<br>');
+  const nfLink = r.nf_arquivo ? ` <a href="${API}/remessas/${r.id}/nf-arquivo" target="_blank" rel="noopener" title="Abrir o PDF da nota fiscal" style="text-decoration:none">📄</a>` : '';
+  const prev = r.modo === 'retirada' ? (r.retirada_prevista ? fmtDate(r.retirada_prevista) : '—') : (r.previsao_entrega ? fmtDate(r.previsao_entrega) : '—');
+  return `<tr style="background:rgba(59,130,246,.05)">
+    <td><strong>${_escHtml(r.numero_pedido)}</strong><div style="font-size:11px;color:var(--accent2,#3b82f6);font-weight:700">REMESSA ${r.numero} · parcial</div></td>
+    <td>${_escHtml(r.cliente_nome || '—')}<div style="font-size:11px;color:var(--muted)">${itens}</div>${r.obs_vendedor ? `<div style="font-size:11px;color:var(--muted)">💬 ${_escHtml(r.obs_vendedor)}</div>` : ''}</td>
+    <td>${_escHtml(r.vendedor_usuario_nome || r.vendedor || '—')}</td>
+    <td>${r.modo === 'retirada' ? '<span style="color:var(--muted)">Cliente retira</span>' : _escHtml(r.transportadora || '—') + (r.cotacao_numero ? `<div style="font-size:11px;color:var(--muted)">cotação nº ${_escHtml(r.cotacao_numero)}</div>` : '')}</td>
+    <td>${r.modo === 'retirada' ? '—' : fmtBRL(r.frete || 0)}</td>
+    <td>${prev}</td>
+    <td style="white-space:nowrap">${_escHtml(r.nota_fiscal || '—')}${nfLink}</td>
+    <td>${pend ? _seloDiasEtapa(r.dias_na_etapa) : (r.data_despacho ? fmtDate(r.data_despacho) : '—')}</td>
+    <td><span class="pill ${pend ? 'pill-warn' : 'pill-success'}">${_ST_REMESSA[r.status] || r.status}</span></td>
+    <td class="flex gap-2" style="flex-wrap:wrap">${acoes}</td>
+  </tr>`;
+}
+
+function _cabecalhoRemessa(r) {
+  return `Pedido: <strong style="color:var(--accent); font-size:16px;">${_escHtml(r.numero_pedido)}</strong> · <strong style="color:var(--accent2,#3b82f6)">Remessa ${r.numero} (parcial)</strong> — Cliente: <strong>${_escHtml(r.cliente_nome || '')}</strong><br>
+    Vendedor: <strong>${_escHtml(r.vendedor_usuario_nome || r.vendedor || '—')}</strong>${r.obs_vendedor ? ' · 💬 ' + _escHtml(r.obs_vendedor) : ''}${r.cotacao_numero ? ' · 📨 Cotação nº <strong style="color:var(--accent)">' + _escHtml(r.cotacao_numero) + '</strong>' : ''}<br>
+    <span style="font-size:13px">Nesta remessa: ${(r.itens || []).map(i => `<strong>${fmtNum(i.quantidade)}</strong> ${_escHtml(i.descricao || '')}`).join(' · ')}</span>`;
+}
+
+async function _volumesRemessa(r) {
+  try {
+    const d = await api('/remessas/pedido/' + r.pedido_id + '/cotacao', 'POST', { itens: (r.itens || []).map(i => ({ pedido_item_id: i.pedido_item_id, quantidade: i.quantidade })) });
+    return d && d.totais ? d : null;
+  } catch (e) { return null; }
+}
+
+async function abrirDespachoRemessa(rid) {
+  const r = _remessasCache.find(x => x.id === rid);
+  if (!r) { showAlert('Remessa não encontrada — atualize a lista.', 'danger'); return; }
+  const p = await api('/pedidos/' + r.pedido_id);
+  document.getElementById('desp-pedido-id').value = r.pedido_id;
+  document.getElementById('desp-remessa-id').value = rid;
+  document.getElementById('desp-cabecalho').innerHTML = _cabecalhoRemessa(r);
+  await _preencherSelectTransp(document.getElementById('desp-transportadora'), r.transportadora || '');
+  document.getElementById('desp-nf').value = r.nota_fiscal || '';
+  document.getElementById('desp-rastreio').value = r.rastreio || '';
+  document.getElementById('desp-frete').value = r.frete || 0;
+  const dataDesp = r.data_despacho || new Date().toISOString().slice(0, 10);
+  document.getElementById('desp-data').value = dataDesp;
+  document.getElementById('desp-previsao').value = r.previsao_entrega || adicionarDiasUteis(dataDesp, 8);
+  document.getElementById('desp-obs').value = r.obs_envio || '';
+  const temEnd = !!(p.entrega_cep || p.entrega_logradouro || p.entrega_cidade);
+  const src = temEnd ? 'entrega_' : 'cliente_';
+  ['cep', 'logradouro', 'numero', 'complemento', 'bairro', 'cidade', 'uf'].forEach(c => { const el = document.getElementById('desp-end-' + c); if (el) el.value = p[src + c] || ''; });
+  const cepEl = document.getElementById('desp-end-cep'); if (cepEl) cepEl.value = _fmtCepDesp(cepEl.value);
+  const chk = document.getElementById('desp-end-atualizar-cad'); if (chk) chk.checked = false;
+  _nfPdfWidget('desp-nf-pdf', r.pedido_id, r, 'desp-nf', '/remessas/' + rid);
+  const resumo = document.getElementById('desp-volumes-resumo');
+  if (resumo) resumo.innerHTML = '';
+  document.getElementById('desp-volumes').value = r.volumes || 1;
+  openModal('modal-despacho');
+  const d = await _volumesRemessa(r);
+  if (resumo && d) resumo.innerHTML = `📦 <strong>${fmtNum(Math.ceil(d.totais.caixas))}</strong> volume(s) · <strong>${String(d.totais.peso_kg).replace('.', ',')}</strong> kg · cubado <strong>${String(d.totais.peso_cubado_kg != null ? d.totais.peso_cubado_kg : '').replace('.', ',')}</strong> kg <span style="color:var(--muted)">(só desta remessa)</span>`;
+  if (d && !r.volumes && d.totais.caixas > 0) document.getElementById('desp-volumes').value = Math.ceil(d.totais.caixas);
+}
+window.abrirDespachoRemessa = abrirDespachoRemessa;
+
+async function abrirRetiradaRemessa(rid) {
+  const r = _remessasCache.find(x => x.id === rid);
+  if (!r) { showAlert('Remessa não encontrada — atualize a lista.', 'danger'); return; }
+  document.getElementById('ret-pedido-id').value = r.pedido_id;
+  document.getElementById('ret-remessa-id').value = rid;
+  document.getElementById('ret-cabecalho').innerHTML = _cabecalhoRemessa(r) + (r.retirada_prevista ? '<br>Previsão de retirada: <strong>' + fmtDate(r.retirada_prevista) + '</strong>' : '');
+  document.getElementById('ret-nf').value = '';
+  document.getElementById('ret-data').value = new Date().toISOString().slice(0, 10);
+  document.getElementById('ret-volumes').value = 1;
+  document.getElementById('ret-obs').value = '';
+  _nfPdfWidget('ret-nf-pdf', r.pedido_id, r, 'ret-nf', '/remessas/' + rid);
+  openModal('modal-retirada');
+  const d = await _volumesRemessa(r);
+  if (d && d.totais.caixas > 0) document.getElementById('ret-volumes').value = Math.ceil(d.totais.caixas);
+}
+window.abrirRetiradaRemessa = abrirRetiradaRemessa;
+
+async function desfazerRemessa(rid) {
+  if (!confirm('Desfazer a conclusão desta remessa? Ela volta para a fila da Expedição e o número da NF é apagado.')) return;
+  try { const r = await api('/remessas/' + rid + '/desfazer', 'POST'); showAlert(r.mensagem); loadTransportadora(); }
+  catch (e) { showAlert(e.message, 'danger'); }
+}
+window.desfazerRemessa = desfazerRemessa;
+
+// Bloco "Envio parcial" no detalhe do pedido (painel)
+async function _carregarRemessasPedido(pedidoId) {
+  const cont = document.getElementById('modal-ped-det-content');
+  if (!cont) return;
+  let d;
+  try { d = await api('/remessas/pedido/' + pedidoId); } catch (e) { return; }
+  if (!d || !(d.remessas || []).length) return;
+  const pct = d.total_pedido ? Math.round(d.total_enviado / d.total_pedido * 100) : 0;
+  const div = document.createElement('div');
+  div.style.cssText = 'margin-top:12px;background:rgba(59,130,246,.06);border:1px solid rgba(59,130,246,.35);border-radius:10px;padding:10px 14px;font-size:13px';
+  div.innerHTML = `<div style="font-weight:700;margin-bottom:6px">📦 Envio parcial — ${fmtNum(d.total_enviado)} de ${fmtNum(d.total_pedido)} já enviados (${pct}%)</div>
+    <div style="height:6px;background:var(--surface2);border-radius:3px;margin-bottom:8px"><div style="height:6px;width:${pct}%;background:var(--accent2,#3b82f6);border-radius:3px"></div></div>
+    ${d.remessas.map(r => `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:4px 0;border-top:1px solid var(--border)">
+      <strong>Remessa ${r.numero}</strong> <span class="pill ${['enviado', 'retirado'].includes(r.status) ? 'pill-success' : 'pill-warn'}">${_ST_REMESSA[r.status] || r.status}</span>
+      <span style="color:var(--muted)">${(r.itens || []).map(i => fmtNum(i.quantidade) + ' ' + _escHtml(i.descricao || '')).join(' · ')}</span>
+      ${r.nota_fiscal ? `<span>NF ${_escHtml(r.nota_fiscal)}</span>` : ''}${r.nf_arquivo ? `<a href="${API}/remessas/${r.id}/nf-arquivo" target="_blank" rel="noopener" style="text-decoration:none">📄</a>` : ''}
+      ${r.data_despacho ? `<span style="color:var(--muted)">${fmtDate(r.data_despacho)}</span>` : ''}</div>`).join('')}`;
+  const ref = document.getElementById('ped-hist-producao-wrap');
+  if (ref) cont.insertBefore(div, ref); else cont.appendChild(div);
+}
+
 
 function adicionarDiasUteis(dataStr, dias) {
   if (!dataStr) return '';
@@ -4778,14 +5397,17 @@ window.atualizarPrevisaoEntrega = atualizarPrevisaoEntrega;
 async function abrirDespacho(id) {
   const p = await api('/pedidos/' + id);
   document.getElementById('desp-pedido-id').value = id;
+  document.getElementById('desp-remessa-id').value = '';
   
   // Cabeçalho destacado e legível
   document.getElementById('desp-cabecalho').innerHTML = `
     Pedido: <strong style="color:var(--accent); font-size:16px;">${p.numero_pedido}</strong> — Cliente: <strong style="color:var(--text);">${p.cliente_nome||''}</strong><br>
     Vendedor: <strong style="color:var(--text); font-weight:bold;">${p.vendedor || 'Não informado'}</strong>
+    ${p.envio_definido_em ? `<br><span style="color:var(--muted);font-size:12px">Frete definido por ${_escHtml(p.envio_definido_por || 'vendedor')} em ${fmtDate(String(p.envio_definido_em).slice(0,10))}${p.obs_vendedor ? ' · 💬 ' + _escHtml(p.obs_vendedor) : ''}</span>` : ''}
+    ${p.cotacao_numero ? `<br><span style="font-size:13px">📨 Cotação da transportadora nº <strong style="color:var(--accent)">${_escHtml(p.cotacao_numero)}</strong></span>` : ''}
   `;
   
-  document.getElementById('desp-transportadora').value = p.transportadora || '';
+  await _preencherSelectTransp(document.getElementById('desp-transportadora'), p.transportadora || '');
   document.getElementById('desp-nf').value = p.nota_fiscal || '';
   document.getElementById('desp-rastreio').value = p.rastreio || '';
   document.getElementById('desp-volumes').value = p.volumes || 1;
@@ -4795,9 +5417,74 @@ async function abrirDespacho(id) {
   document.getElementById('desp-data').value = dataDespacho;
   document.getElementById('desp-previsao').value = p.previsao_entrega || adicionarDiasUteis(dataDespacho, 8);
   document.getElementById('desp-obs').value = p.obs_envio || '';
+
+  // Endereço de entrega: o já salvo neste pedido, senão o do cadastro do cliente
+  const temEndPedido = !!(p.entrega_cep || p.entrega_logradouro || p.entrega_cidade);
+  const src = temEndPedido ? 'entrega_' : 'cliente_';
+  ['cep','logradouro','numero','complemento','bairro','cidade','uf'].forEach(c => {
+    const el = document.getElementById('desp-end-' + c);
+    if (el) el.value = p[src + c] || '';
+  });
+  const cepEl = document.getElementById('desp-end-cep');
+  if (cepEl) cepEl.value = _fmtCepDesp(cepEl.value);
+  _despCepBuscado = cepEl ? cepEl.value.replace(/\D/g, '') : '';
+  const orig = document.getElementById('desp-end-origem');
+  if (orig) orig.textContent = temEndPedido ? 'Endereço específico deste pedido' : 'Do cadastro do cliente — confira antes de despachar';
+  const chk = document.getElementById('desp-end-atualizar-cad');
+  if (chk) chk.checked = false;
+  _nfPdfWidget('desp-nf-pdf', id, p, 'desp-nf');
   openModal('modal-despacho');
+  // Volumes e peso calculados pelas caixas (cadastro do produto + lançamentos manuais)
+  if (typeof resumoCotacaoHTML === 'function') {
+    const d = await resumoCotacaoHTML(id, document.getElementById('desp-volumes-resumo'));
+    if (d && !p.volumes && d.totais && d.totais.caixas > 0) {
+      document.getElementById('desp-volumes').value = Math.ceil(d.totais.caixas);
+    }
+  }
 }
 window.abrirDespacho = abrirDespacho;
+
+// Quando a Expedição lança/exclui caixas com o despacho aberto, atualiza o resumo e os volumes
+window.cotAoAlterar = function (pedidoId, d) {
+  if (document.getElementById('ped-transp-tbody') && document.getElementById('ped-transp-tbody').offsetParent) { try { loadTransportadora(); } catch (e) {} }
+  const det = document.getElementById('ped-det-embalagem');
+  const detModal = document.getElementById('modal-ped-detalhe');
+  if (det && detModal && detModal.classList.contains('open')) resumoCotacaoHTML(pedidoId, det);
+  const el = document.getElementById('desp-volumes-resumo');
+  const modal = document.getElementById('modal-despacho');
+  if (!el || !modal || !modal.classList.contains('open')) return;
+  if (String(document.getElementById('desp-pedido-id').value) !== String(pedidoId)) return;
+  resumoCotacaoHTML(pedidoId, el);
+  if (d && d.totais && d.totais.caixas > 0) document.getElementById('desp-volumes').value = Math.ceil(d.totais.caixas);
+};
+
+let _despCepBuscado = '';
+function _fmtCepDesp(v) {
+  const d = String(v || '').replace(/\D/g, '').slice(0, 8);
+  return d.length > 5 ? d.slice(0, 5) + '-' + d.slice(5) : d;
+}
+
+async function buscarCepDespacho() {
+  const el = document.getElementById('desp-end-cep');
+  if (!el) return;
+  const cep = el.value.replace(/\D/g, '');
+  el.value = _fmtCepDesp(cep);
+  if (cep.length !== 8 || cep === _despCepBuscado) return;
+  try {
+    const d = await api('/pedidos/busca-cep/' + cep);
+    _despCepBuscado = cep;
+    if (d.logradouro) document.getElementById('desp-end-logradouro').value = d.logradouro;
+    if (d.bairro) document.getElementById('desp-end-bairro').value = d.bairro;
+    if (d.cidade) document.getElementById('desp-end-cidade').value = d.cidade;
+    if (d.uf) document.getElementById('desp-end-uf').value = d.uf;
+    document.getElementById('desp-end-numero').value = '';
+    document.getElementById('desp-end-complemento').value = '';
+    document.getElementById('desp-end-numero').focus();
+  } catch (e) {
+    showAlert('CEP não encontrado: ' + e.message, 'danger');
+  }
+}
+window.buscarCepDespacho = buscarCepDespacho;
 
 async function salvarDespacho() {
   const id = document.getElementById('desp-pedido-id').value;
@@ -4813,15 +5500,254 @@ async function salvarDespacho() {
     previsao_entrega: document.getElementById('desp-previsao').value,
     obs_envio: document.getElementById('desp-obs').value.trim()
   };
+  ['cep','logradouro','numero','complemento','bairro','cidade','uf'].forEach(c => {
+    const el = document.getElementById('desp-end-' + c);
+    if (el) body['entrega_' + c] = el.value.trim();
+  });
+  const chkCad = document.getElementById('desp-end-atualizar-cad');
+  body.atualizar_cadastro_cliente = !!(chkCad && chkCad.checked);
   if (!body.transportadora) { showAlert('Informe a transportadora', 'danger'); return; }
+  if (!body.nota_fiscal) { showAlert('Informe o número da nota fiscal', 'danger'); return; }
+  const remessaId = document.getElementById('desp-remessa-id').value;
   try {
-    await api('/pedidos/' + id + '/despachar', 'POST', body);
-    closeModal('modal-despacho');
-    showAlert('Pedido despachado!');
+    if (remessaId) {
+      const r = await api('/remessas/' + remessaId + '/despachar', 'POST', body);
+      closeModal('modal-despacho');
+      showAlert(r.mensagem || 'Remessa despachada!');
+    } else {
+      await api('/pedidos/' + id + '/despachar', 'POST', body);
+      closeModal('modal-despacho');
+      showAlert('Pedido despachado!');
+    }
     loadTransportadora();
   } catch(e) { showAlert(e.message, 'danger'); }
 }
 window.salvarDespacho = salvarDespacho;
+
+// ─── PDF DA NOTA FISCAL (Expedição anexa; vendedor e gestor abrem) ──────────
+function _nfPdfWidget(elId, pedidoId, p, inputNfId, base) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  base = base || ('/pedidos/' + pedidoId);
+  el.dataset.base = base;
+  const pode = temPermissao('expedicao', 'despachar') || (window.meuUsuario && window.meuUsuario.role === 'gestor') || localStorage.getItem('user_role') === 'gestor';
+  const tem = !!(p && p.nf_arquivo);
+  const url = API + base + '/nf-arquivo';
+  let html = '';
+  if (tem) {
+    html = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);border-radius:8px;padding:8px 12px;font-size:13px">
+      <span>📄 <strong>${_escHtml(p.nf_arquivo_nome || 'nota-fiscal.pdf')}</strong>${p.nf_arquivo_por ? ` <span style="color:var(--muted)">· ${_escHtml(p.nf_arquivo_por)}${p.nf_arquivo_em ? ' em ' + fmtDate(String(p.nf_arquivo_em).slice(0, 10)) : ''}</span>` : ''}</span>
+      <a class="btn btn-sm btn-secondary" href="${url}" target="_blank" rel="noopener" style="text-decoration:none">👁 Ver</a>
+      ${pode ? `<label class="btn btn-sm btn-secondary" style="cursor:pointer;margin:0">🔄 Trocar<input type="file" accept="application/pdf,.pdf" style="display:none" onchange="_nfPdfEnviar(this,'${elId}',${pedidoId},${inputNfId ? `'${inputNfId}'` : 'null'})"></label>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="_nfPdfRemover('${elId}',${pedidoId},${inputNfId ? `'${inputNfId}'` : 'null'})">🗑</button>` : ''}
+      <div style="flex-basis:100%;font-size:12px">${p.nf_chave
+        ? `<span style="color:var(--muted)">Chave NF:</span> <span style="font-family:monospace">${_escHtml(String(p.nf_chave).replace(/(\d{4})(?=\d)/g, '$1 '))}</span> <button type="button" class="btn btn-sm btn-secondary" style="padding:2px 8px;font-size:11px" onclick="navigator.clipboard && navigator.clipboard.writeText('${_escHtml(p.nf_chave)}').then(()=>showAlert('Chave copiada'))">📋 Copiar</button>`
+        : '<span style="color:var(--warn)">Não consegui ler a chave de acesso neste PDF.</span>'}</div>
+    </div>`;
+  } else if (pode) {
+    html = `<label class="btn btn-secondary" style="cursor:pointer;margin:0;display:inline-flex;align-items:center;gap:6px">📎 Anexar PDF da NF<input type="file" accept="application/pdf,.pdf" style="display:none" onchange="_nfPdfEnviar(this,'${elId}',${pedidoId},${inputNfId ? `'${inputNfId}'` : 'null'})"></label>
+      <span style="font-size:12px;color:var(--muted);margin-left:8px">O número da NF é preenchido a partir do PDF, quando possível.</span>`;
+  } else {
+    html = '<span style="font-size:13px;color:var(--muted)">Sem PDF anexado.</span>';
+  }
+  el.innerHTML = html;
+}
+window._nfPdfWidget = _nfPdfWidget;
+
+function _nfPdfLink(p) {
+  return p && p.nf_arquivo ? ` <a href="${API}/pedidos/${p.id}/nf-arquivo" target="_blank" rel="noopener" title="Abrir o PDF da nota fiscal" style="text-decoration:none">📄</a>` : '';
+}
+window._nfPdfLink = _nfPdfLink;
+
+async function _nfPdfRecarregar(elId, pedidoId, inputNfId) {
+  const base = (document.getElementById(elId) || {}).dataset?.base || ('/pedidos/' + pedidoId);
+  try {
+    if (base.startsWith('/remessas/')) {
+      const rid = parseInt(base.split('/')[2]);
+      const r = ((await api('/remessas/fila')) || []).find(x => x.id === rid);
+      _remessasCache = _remessasCache.filter(x => x.id !== rid).concat(r ? [r] : []);
+      _nfPdfWidget(elId, pedidoId, r, inputNfId, base);
+    } else { const p = await api('/pedidos/' + pedidoId); _nfPdfWidget(elId, pedidoId, p, inputNfId); }
+  } catch (e) {}
+  if (typeof loadTransportadora === 'function' && document.getElementById('ped-transp-filtro')) { try { loadTransportadora(); } catch (e) {} }
+}
+
+async function _nfPdfEnviar(input, elId, pedidoId, inputNfId) {
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const el = document.getElementById(elId);
+  if (el) el.innerHTML = '<span style="font-size:13px;color:var(--muted)">Enviando PDF...</span>';
+  try {
+    const fd = new FormData(); fd.append('arquivo', f);
+    const base = (el && el.dataset.base) || ('/pedidos/' + pedidoId);
+    const r = await fetch(API + base + '/nf-arquivo', { method: 'POST', body: fd, credentials: 'same-origin' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || 'Erro ao enviar o PDF');
+    const nfEl = inputNfId ? document.getElementById(inputNfId) : null;
+    const msgChave = d.chave ? ' Chave de acesso lida do PDF.' : ' (não achei a chave de acesso no PDF)';
+    if (nfEl && !nfEl.value.trim() && d.numero_nf) {
+      nfEl.value = d.numero_nf;
+      showAlert('PDF anexado. Número da NF preenchido pelo PDF: ' + d.numero_nf + ' — confira.' + msgChave);
+    } else showAlert('PDF da nota fiscal anexado.' + msgChave);
+  } catch (e) { showAlert(e.message, 'danger'); }
+  await _nfPdfRecarregar(elId, pedidoId, inputNfId);
+}
+window._nfPdfEnviar = _nfPdfEnviar;
+
+async function _nfPdfRemover(elId, pedidoId, inputNfId) {
+  if (!confirm('Remover o PDF da nota fiscal deste pedido?')) return;
+  const base = (document.getElementById(elId) || {}).dataset?.base || ('/pedidos/' + pedidoId);
+  try { await api(base + '/nf-arquivo', 'DELETE'); showAlert('PDF removido'); }
+  catch (e) { showAlert(e.message, 'danger'); }
+  await _nfPdfRecarregar(elId, pedidoId, inputNfId);
+}
+window._nfPdfRemover = _nfPdfRemover;
+
+async function abrirRetirada(id) {
+  let p;
+  try { p = await api('/pedidos/' + id); } catch (e) { showAlert('Erro ao carregar pedido: ' + e.message, 'danger'); return; }
+  document.getElementById('ret-pedido-id').value = id;
+  document.getElementById('ret-remessa-id').value = '';
+  document.getElementById('ret-cabecalho').innerHTML = `
+    Pedido: <strong style="color:var(--accent); font-size:16px;">${p.numero_pedido}</strong> — Cliente: <strong>${p.cliente_nome || ''}</strong><br>
+    Vendedor: <strong>${p.vendedor || 'Não informado'}</strong>${p.retirada_prevista ? ' · Previsão de retirada: <strong>' + fmtDate(p.retirada_prevista) + '</strong>' : ''}
+    ${p.obs_vendedor ? '<br><span style="color:var(--muted);font-size:12px">💬 ' + _escHtml(p.obs_vendedor) + '</span>' : ''}`;
+  document.getElementById('ret-nf').value = '';
+  document.getElementById('ret-data').value = new Date().toISOString().slice(0, 10);
+  document.getElementById('ret-volumes').value = 1;
+  document.getElementById('ret-obs').value = '';
+  _nfPdfWidget('ret-nf-pdf', id, p, 'ret-nf');
+  openModal('modal-retirada');
+}
+window.abrirRetirada = abrirRetirada;
+
+async function salvarRetirada() {
+  const id = document.getElementById('ret-pedido-id').value;
+  const body = {
+    nota_fiscal: document.getElementById('ret-nf').value.trim(),
+    data_retirada: document.getElementById('ret-data').value,
+    volumes: parseInt(document.getElementById('ret-volumes').value) || 0,
+    obs: document.getElementById('ret-obs').value.trim()
+  };
+  if (!body.nota_fiscal) { showAlert('Informe o número da nota fiscal', 'danger'); return; }
+  const remessaId = document.getElementById('ret-remessa-id').value;
+  try {
+    if (remessaId) {
+      const r = await api('/remessas/' + remessaId + '/retirar', 'POST', body);
+      showAlert(r.mensagem || 'Retirada registrada!');
+    } else {
+      await api('/pedidos/' + id + '/retirar', 'POST', body);
+      showAlert('Retirada registrada!');
+    }
+    closeModal('modal-retirada');
+    loadTransportadora();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.salvarRetirada = salvarRetirada;
+
+// ─── CADASTRO DE TRANSPORTADORAS ──────────────────────────────────────────────
+let _transpCache = [];
+
+function _podeEditarTransp() {
+  const r = window.usuarioLogado && window.usuarioLogado.role;
+  return r === 'gestor' || r === 'expedicao';
+}
+
+async function _preencherSelectTransp(sel, atual) {
+  if (!sel) return;
+  let lista = [];
+  try { lista = await api('/pedidos/transportadoras?ativos=1'); } catch (e) { lista = []; }
+  const nomes = lista.map(t => t.nome);
+  let html = '<option value="">— Selecione a transportadora —</option>' + nomes.map(n => `<option value="${_escHtml(n)}">${_escHtml(n)}</option>`).join('');
+  if (atual && !nomes.some(n => n.toLowerCase() === String(atual).toLowerCase())) {
+    html += `<option value="${_escHtml(atual)}">${_escHtml(atual)} (fora do cadastro)</option>`;
+  }
+  sel.innerHTML = html;
+  const achado = nomes.find(n => n.toLowerCase() === String(atual || '').toLowerCase());
+  sel.value = achado || atual || '';
+}
+
+async function loadCadastroTransp() {
+  const tbody = document.getElementById('transp-cad-tbody');
+  if (!tbody) return;
+  const btnNovo = document.getElementById('transp-cad-novo');
+  if (btnNovo) btnNovo.style.display = _podeEditarTransp() ? '' : 'none';
+  try { _transpCache = await api('/pedidos/transportadoras'); } catch (e) { tbody.innerHTML = `<tr><td colspan="9" style="color:var(--danger);padding:16px">${_escHtml(e.message)}</td></tr>`; return; }
+  const busca = (document.getElementById('transp-cad-busca')?.value || '').trim().toLowerCase();
+  const lista = busca ? _transpCache.filter(t => (t.nome + ' ' + (t.cnpj || '') + ' ' + (t.contato || '')).toLowerCase().includes(busca)) : _transpCache;
+  if (!lista.length) { tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px">Nenhuma transportadora cadastrada</td></tr>'; return; }
+  const pode = _podeEditarTransp();
+  tbody.innerHTML = lista.map(t => `<tr style="${t.ativo ? '' : 'opacity:.55'}">
+    <td><strong>${_escHtml(t.nome)}</strong>${t.observacoes ? `<div style="font-size:11px;color:var(--muted)">${_escHtml(t.observacoes)}</div>` : ''}</td>
+    <td>${_escHtml(t.cnpj || '—')}</td>
+    <td>${_escHtml(t.telefone || '—')}${t.contato ? `<div style="font-size:11px;color:var(--muted)">${_escHtml(t.contato)}</div>` : ''}</td>
+    <td>${t.site_rastreio ? `<a href="${_escHtml(/^https?:\/\//i.test(t.site_rastreio) ? t.site_rastreio : 'https://' + t.site_rastreio)}" target="_blank" rel="noopener" style="color:var(--accent2)">abrir ↗</a>` : '—'}</td>
+    <td>${t.envios || 0}</td>
+    <td>${t.ultimo_envio ? fmtDate(t.ultimo_envio) : '—'}</td>
+    <td>${fmtBRL(t.total_frete || 0)}</td>
+    <td><span class="pill ${t.ativo ? 'pill-success' : 'pill-danger'}">${t.ativo ? 'Ativa' : 'Inativa'}</span></td>
+    <td class="flex gap-2" style="flex-wrap:wrap">${pode ? `<button class="btn btn-sm btn-secondary" onclick="abrirModalTransp(${t.id})">✏️ Editar</button><button class="btn btn-sm btn-secondary" title="Juntar com outra transportadora repetida" onclick="abrirUnificarTransp(${t.id})">🔗 Unificar</button>` : ''}</td>
+  </tr>`).join('');
+}
+
+function abrirModalTransp(id) {
+  const t = id ? _transpCache.find(x => x.id === id) : null;
+  document.getElementById('transp-modal-title').textContent = t ? '🚚 Editar transportadora' : '🚚 Nova transportadora';
+  document.getElementById('transp-id').value = t ? t.id : '';
+  const campos = { nome: 'nome', cnpj: 'cnpj', telefone: 'telefone', contato: 'contato', email: 'email', site: 'site_rastreio', obs: 'observacoes' };
+  Object.entries(campos).forEach(([el, k]) => { document.getElementById('transp-' + el).value = t ? (t[k] || '') : ''; });
+  document.getElementById('transp-ativo').value = t ? String(t.ativo ? 1 : 0) : '1';
+  openModal('modal-transportadora');
+}
+
+async function salvarTransp() {
+  const id = document.getElementById('transp-id').value;
+  const body = {
+    nome: document.getElementById('transp-nome').value.trim(),
+    cnpj: document.getElementById('transp-cnpj').value.trim(),
+    telefone: document.getElementById('transp-telefone').value.trim(),
+    contato: document.getElementById('transp-contato').value.trim(),
+    email: document.getElementById('transp-email').value.trim(),
+    site_rastreio: document.getElementById('transp-site').value.trim(),
+    observacoes: document.getElementById('transp-obs').value.trim(),
+    ativo: +document.getElementById('transp-ativo').value
+  };
+  if (!body.nome) { showAlert('Informe o nome da transportadora', 'danger'); return; }
+  try {
+    if (id) await api('/pedidos/transportadoras/' + id, 'PUT', body);
+    else await api('/pedidos/transportadoras', 'POST', body);
+    closeModal('modal-transportadora');
+    showAlert('Transportadora salva!');
+    loadCadastroTransp();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+
+function abrirUnificarTransp(id) {
+  const t = _transpCache.find(x => x.id === id);
+  if (!t) return;
+  document.getElementById('unif-de-id').value = id;
+  document.getElementById('unif-texto').innerHTML = `Os pedidos de <strong style="color:var(--text)">${_escHtml(t.nome)}</strong> passam para a transportadora escolhida abaixo, e o cadastro de <strong style="color:var(--text)">${_escHtml(t.nome)}</strong> é removido. Use para juntar nomes repetidos (ex.: “BRASPRESS” e “Braspress Ltda”).`;
+  document.getElementById('unif-para').innerHTML = _transpCache.filter(x => x.id !== id).map(x => `<option value="${x.id}">${_escHtml(x.nome)}${x.ativo ? '' : ' (inativa)'}</option>`).join('');
+  openModal('modal-unificar-transp');
+}
+
+async function confirmarUnificarTransp() {
+  const de = document.getElementById('unif-de-id').value;
+  const para = document.getElementById('unif-para').value;
+  if (!para) return;
+  try {
+    const r = await api('/pedidos/transportadoras/' + de + '/unificar', 'POST', { para_id: +para });
+    closeModal('modal-unificar-transp');
+    showAlert(r.mensagem);
+    loadCadastroTransp();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+
+window.loadCadastroTransp = loadCadastroTransp;
+window.abrirModalTransp = abrirModalTransp;
+window.salvarTransp = salvarTransp;
+window.abrirUnificarTransp = abrirUnificarTransp;
+window.confirmarUnificarTransp = confirmarUnificarTransp;
 
 async function verProdutosEnviados(id) {
   let p;
@@ -4833,7 +5759,9 @@ async function verProdutosEnviados(id) {
       Pedido: <strong style="color:var(--accent)">${p.numero_pedido}</strong> — Cliente: <strong>${p.cliente_nome || ''}</strong><br>
       Transportadora: <strong>${p.transportadora || '—'}</strong> · NF: <strong>${p.nota_fiscal || '—'}</strong> · Rastreio: <strong>${p.rastreio || '—'}</strong><br>
       Despacho: <strong>${p.data_despacho ? fmtDate(p.data_despacho) : '—'}</strong> · Volumes: <strong>${p.volumes || '—'}</strong> · Frete pago: <strong>${fmtBRL(p.frete_pago || 0)}</strong>
+      ${(p.entrega_logradouro || p.entrega_cidade) ? `<br>📍 Entrega: <strong>${_escHtml([[p.entrega_logradouro, p.entrega_numero].filter(Boolean).join(', '), p.entrega_complemento, p.entrega_bairro, [p.entrega_cidade, p.entrega_uf].filter(Boolean).join('/'), p.entrega_cep ? 'CEP ' + _fmtCepDesp(p.entrega_cep) : ''].filter(Boolean).join(' — '))}</strong>` : ''}
     </div>
+    <div style="margin-bottom:14px"><div style="font-size:13px;font-weight:600;margin-bottom:6px">PDF da nota fiscal</div><div id="envio-nf-pdf"></div></div>
     <div style="font-size:13px;font-weight:600;margin-bottom:8px">Produtos enviados</div>
     <div class="table-wrap">
       <table>
@@ -4843,7 +5771,12 @@ async function verProdutosEnviados(id) {
         </tbody>
       </table>
     </div>`;
+  _nfPdfWidget('envio-nf-pdf', id, p, null);
   if (typeof aplicarPermissoesUI === 'function') aplicarPermissoesUI();
+  const btnEd = document.querySelector('#modal-envio-detalhe [onclick="editarEnvioAPartirDoDetalhe()"]');
+  if (btnEd) btnEd.style.display = (p.status === 'enviado' && temPermissao('expedicao', 'despachar')) ? '' : 'none';
+  const btnDf = document.querySelector('#modal-envio-detalhe [onclick="desfazerEnvio()"]');
+  if (btnDf) btnDf.style.display = (['enviado', 'retirado'].includes(p.status) && temPermissao('expedicao', 'desfazer')) ? '' : 'none';
   openModal('modal-envio-detalhe');
 }
 window.verProdutosEnviados = verProdutosEnviados;
@@ -4858,13 +5791,13 @@ window.editarEnvioAPartirDoDetalhe = editarEnvioAPartirDoDetalhe;
 async function desfazerEnvio() {
   const id = document.getElementById('envio-detalhe-pedido-id').value;
   if (!id) return;
-  if (!confirm('Desfazer o envio deste pedido? Ele volta para "A despachar" na fila de expedição, e os dados de transportadora/NF/rastreio serão apagados.')) return;
+  if (!confirm('Desfazer a conclusão deste pedido? Ele volta para a fila da Expedição (Aguardando NF ou Aguardando retirada) e os dados da NF serão apagados.')) return;
   try {
-    await api('/pedidos/' + id + '/desfazer-despacho', 'POST');
-    showAlert('Envio desfeito — pedido voltou para a fila de expedição');
+    const r = await api('/pedidos/' + id + '/desfazer-despacho', 'POST');
+    showAlert(r.mensagem || 'Desfeito — pedido voltou para a fila da Expedição');
     closeModal('modal-envio-detalhe');
     const filtroSel = document.getElementById('ped-transp-filtro');
-    if (filtroSel) filtroSel.value = 'a_despachar';
+    if (filtroSel) filtroSel.value = r.status === 'aguardando_retirada' ? 'aguardando_retirada' : (r.status === 'produzido' ? (window.usuarioLogado && window.usuarioLogado.role === 'gestor' ? 'aguardando_vendedor' : 'aguardando_nf') : 'aguardando_nf');
     loadTransportadora();
   } catch(e) { showAlert(e.message, 'danger'); }
 }
@@ -4883,10 +5816,28 @@ async function confirmarEntrega(id) {
 }
 window.confirmarEntrega = confirmarEntrega;
 
+// Gestor: pedido que já saiu por fora do sistema (sem NF lançada aqui)
+function _ehGestorLogado() {
+  return (window.usuarioLogado && window.usuarioLogado.role === 'gestor') || localStorage.getItem('user_role') === 'gestor';
+}
+function _podeMarcarEntregue(status) {
+  return !['entregue', 'retirado', 'em_estoque'].includes(status || 'aberto');
+}
+async function marcarJaEntregue(id, numero) {
+  if (!confirm('Marcar o pedido ' + numero + ' como entregue?\n\nUse para pedido que já saiu por fora do sistema. Ele sai de todas as listas de pendentes (produção, vendedor e Expedição).')) return false;
+  try {
+    await api('/pedidos/' + id + '/confirmar-entrega', 'POST', {});
+    showAlert('Pedido ' + numero + ' marcado como entregue.');
+    if (document.getElementById('ped-transp-filtro')) loadTransportadora();
+    return true;
+  } catch (e) { showAlert(e.message, 'danger'); return false; }
+}
+window.marcarJaEntregue = marcarJaEntregue;
+
 // ─── TRANSPORTADORA / RELATÓRIOS ──────────────────────────────────────────────
 
 function switchTranspTab(tab) {
-  ['fila', 'entregues', 'relatorios'].forEach(t => {
+  ['fila', 'entregues', 'relatorios', 'cadastro'].forEach(t => {
     const el = document.getElementById('transp-content-' + t);
     const btn = document.getElementById('transp-btn-' + t);
     const flt = document.getElementById('transp-filter-' + t);
@@ -4899,6 +5850,8 @@ function switchTranspTab(tab) {
   });
   if (tab === 'fila') {
     loadTransportadora();
+  } else if (tab === 'cadastro') {
+    loadCadastroTransp();
   } else if (tab === 'entregues') {
     loadPedidosEntregues();
   } else if (tab === 'relatorios') {
@@ -4919,7 +5872,8 @@ async function loadPedidosEntregues() {
 
   let rows = await api('/pedidos/');
   const st = p => p.status_efetivo || p.status;
-  let lista = rows.filter(p => st(p) === 'entregue');
+  let lista = rows.filter(p => ['entregue', 'retirado'].includes(st(p)))
+    .map(p => st(p) === 'retirado' ? Object.assign({}, p, { data_entrega: p.data_entrega || p.data_despacho }) : p);
 
   if (busca) {
     lista = lista.filter(p => 
@@ -4959,7 +5913,7 @@ async function loadPedidosEntregues() {
       <td><strong>${p.numero_pedido}</strong></td>
       <td>${p.cliente_nome || '—'}</td>
       <td>${p.transportadora || '—'}</td>
-      <td>${p.nota_fiscal || '—'}</td>
+      <td style="white-space:nowrap">${p.nota_fiscal || '—'}${_nfPdfLink(p)}</td>
       <td>${p.rastreio || '—'}</td>
       <td>${p.volumes || '—'}</td>
       <td>${p.data_despacho ? fmtDate(p.data_despacho) : '—'}</td>
@@ -5271,9 +6225,180 @@ function exportarRelatorioTransp(formato) {
 }
 window.exportarRelatorioTransp = exportarRelatorioTransp;
 
+// ─── RELATÓRIO DE PEDIDOS EM ABERTO (gestor e produção) ──────────────────────
+const _REL_AB_STATUS = [
+  ['aberto', 'Aberto', true], ['em_producao', 'Em produção', true], ['produzido', 'Produzido', false],
+  ['em_estoque', 'Em estoque do cliente', false], ['aguardando_nf', 'Aguardando NF', false],
+  ['aguardando_retirada', 'Aguardando retirada', false], ['enviado', 'Enviado', false], ['retirado', 'Retirado', false],
+];
+const _REL_AB_NOME = Object.fromEntries(_REL_AB_STATUS.map(s => [s[0], s[1]]));
+let _relAbDados = null;
+
+function _relAbNum(v) { return Number(v || 0).toLocaleString('pt-BR', { maximumFractionDigits: 2 }); }
+function _relAbData(s) { if (!s) return '—'; const [a, m, d] = String(s).slice(0, 10).split('-'); return d ? `${d}/${m}/${a}` : s; }
+
+function abrirRelatorioAbertos() {
+  const box = document.getElementById('rel-ab-status');
+  if (box && !box.childElementCount) {
+    box.innerHTML = _REL_AB_STATUS.map(([v, n, on]) =>
+      `<label style="display:flex;gap:5px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" value="${v}" ${on ? 'checked' : ''}> ${n}</label>`).join('');
+  }
+  const ehComercial = window.usuarioLogado && window.usuarioLogado.role === 'comercial';
+  const vw = document.getElementById('rel-ab-vend-wrap');
+  if (vw) vw.style.display = ehComercial ? 'none' : '';
+  openModal('modal-rel-abertos');
+  gerarRelatorioAbertos();
+}
+
+async function gerarRelatorioAbertos() {
+  const prev = document.getElementById('rel-ab-preview');
+  const sts = Array.from(document.querySelectorAll('#rel-ab-status input:checked')).map(i => i.value);
+  if (!sts.length) { prev.innerHTML = '<p style="color:#b45309">Marque pelo menos um status.</p>'; return; }
+  const q = new URLSearchParams({ status: sts.join(',') });
+  const vend = document.getElementById('rel-ab-vendedor')?.value;
+  const prazo = document.getElementById('rel-ab-prazo')?.value;
+  if (vend) q.set('vendedor_id', vend);
+  if (prazo) q.set('prazo_ate', prazo);
+  prev.innerHTML = '<p style="color:#666">Gerando...</p>';
+  try {
+    _relAbDados = await api('/pedidos/relatorio-abertos?' + q.toString());
+  } catch (e) {
+    prev.innerHTML = `<p style="color:#b91c1c">Não consegui gerar: ${_escHtml(e.message)}</p>`;
+    return;
+  }
+  const sel = document.getElementById('rel-ab-vendedor');
+  if (sel && (_relAbDados.vendedores || []).length) {
+    const atual = sel.value;
+    sel.innerHTML = '<option value="">Todos</option>' + _relAbDados.vendedores
+      .map(v => `<option value="${v.id}" ${String(v.id) === atual ? 'selected' : ''}>${_escHtml(v.nome)}</option>`).join('');
+  }
+  _relAbRender();
+}
+
+function _relAbHtml(d, comItens, comProduto) {
+  const r = d.resumo || {};
+  const card = (rot, val, cor) => `<div style="flex:1;min-width:120px;border:1px solid #ddd;border-radius:8px;padding:8px 10px">
+      <div style="font-size:10px;text-transform:uppercase;color:#666;letter-spacing:.4px">${rot}</div>
+      <div style="font-size:20px;font-weight:700;color:${cor || '#111'}">${val}</div></div>`;
+  const vendSel = document.getElementById('rel-ab-vendedor');
+  const vendNome = vendSel && vendSel.value ? vendSel.options[vendSel.selectedIndex].text : '';
+  const prazoAte = document.getElementById('rel-ab-prazo')?.value;
+  const filtros = [
+    'Status: ' + (d.filtro_status || []).map(s => _REL_AB_NOME[s] || s).join(', '),
+    vendNome ? 'Vendedor: ' + vendNome : '',
+    prazoAte ? 'Prazo até ' + _relAbData(prazoAte) : '',
+  ].filter(Boolean).join(' · ');
+
+  let h = `<div style="font-size:11px;color:#555;margin-bottom:10px">Gerado em ${_escHtml(d.gerado_em)} · ${_escHtml(filtros)}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
+      ${card('Pedidos', r.pedidos || 0)}
+      ${card('Atrasados', r.atrasados || 0, (r.atrasados ? '#b91c1c' : '#111'))}
+      ${card('Vencem em até 3 dias', r.vence_3d || 0, (r.vence_3d ? '#b45309' : '#111'))}
+      ${card('Itens a produzir', r.itens_pendentes || 0)}
+      ${card('Falta produzir (un.)', _relAbNum(r.falta_produzir))}
+    </div>`;
+
+  const th = 'style="background:#333;color:#fff;padding:6px;text-align:left;font-size:11px"';
+  const td = 'style="padding:5px 6px;border-bottom:1px solid #ddd;font-size:11.5px;vertical-align:top"';
+  if (!(d.pedidos || []).length) {
+    h += '<p style="color:#555">Nenhum pedido com esses filtros.</p>';
+  } else {
+    h += `<div style="font-weight:700;font-size:13px;margin:4px 0 6px">Pedidos por prazo (atrasados primeiro)</div>
+      <table style="width:100%;border-collapse:collapse;margin-bottom:18px"><thead><tr>
+        <th ${th}>Nº</th><th ${th}>Cliente</th><th ${th}>Vendedor</th><th ${th}>Pedido em</th><th ${th}>Prazo</th>
+        <th ${th}>Dias</th><th ${th}>Status</th><th ${th}>Produção</th><th ${th}>Origem</th></tr></thead><tbody>`;
+    for (const p of d.pedidos) {
+      let diasTxt = '—', diasCor = '#666';
+      if (p.dias !== null && p.dias !== undefined) {
+        if (p.dias < 0) { diasTxt = `Atrasado ${-p.dias}d`; diasCor = '#b91c1c'; }
+        else if (p.dias === 0) { diasTxt = 'Hoje'; diasCor = '#b45309'; }
+        else { diasTxt = p.dias + 'd'; diasCor = p.dias <= 3 ? '#b45309' : '#111'; }
+      }
+      const bg = p.dias !== null && p.dias < 0 ? 'background:#fef2f2;' : '';
+      h += `<tr style="${bg}">
+        <td ${td}><b>${_escHtml(p.numero_pedido)}</b>${p.prioridade ? ' <span title="Prioridade aprovada">⭐</span>' : ''}</td>
+        <td ${td}>${_escHtml(p.cliente)}</td>
+        <td ${td}>${_escHtml(p.vendedor || '—')}</td>
+        <td ${td}>${_relAbData(p.data_pedido)}</td>
+        <td ${td}>${_relAbData(p.prazo)}</td>
+        <td ${td}><b style="color:${diasCor}">${diasTxt}</b></td>
+        <td ${td}>${_escHtml(_REL_AB_NOME[p.status] || p.status)}</td>
+        <td ${td}><span style="white-space:nowrap">${p.pct}%${p.falta > 0 ? ` · falta ${_relAbNum(p.falta)}` : ''}</span></td>
+        <td ${td}>${p.origem}${p.tem_arte ? ' · 🎨 arte' : ''}</td></tr>`;
+      if (p.observacao) {
+        h += `<tr style="${bg}"><td ${td}></td><td ${td} colspan="8"><b>Obs. produção: ${_escHtml(p.observacao)}</b></td></tr>`;
+      }
+      if (comItens && (p.itens || []).length) {
+        const linhas = p.itens.map(i => {
+          const cor = i.falta > 0 ? '#111' : '#16a34a';
+          const fim = i.revenda ? (i.falta > 0 ? 'revenda (separar)' : 'revenda ✓')
+                    : (i.falta > 0 ? (i.produzida > 0 ? `feito ${_relAbNum(i.produzida)} · ` : '') + `<b>falta ${_relAbNum(i.falta)}</b>` : 'pronto ✓');
+          return `<div style="display:flex;gap:10px;justify-content:space-between;color:${cor}">
+              <span>• ${_escHtml(i.descricao)}</span><span style="white-space:nowrap">${_relAbNum(i.quantidade)} ${_escHtml(i.unidade || '')} — ${fim}</span></div>`;
+        }).join('');
+        h += `<tr style="${bg}"><td ${td}></td><td ${td} colspan="8" style="padding:2px 6px 8px;border-bottom:1px solid #ddd;font-size:11px;color:#333">${linhas}</td></tr>`;
+      }
+    }
+    h += '</tbody></table>';
+  }
+
+  if (comProduto && (d.por_produto || []).length) {
+    h += `<div style="font-weight:700;font-size:13px;margin:4px 0 6px;page-break-before:auto">O que falta produzir, por produto</div>
+      <table style="width:100%;border-collapse:collapse"><thead><tr>
+        <th ${th}>Produto</th><th ${th} style="background:#333;color:#fff;padding:6px;text-align:right;font-size:11px">Falta (un.)</th>
+        <th ${th}>Pedidos</th><th ${th}>Prazo mais próximo</th></tr></thead><tbody>
+      ${d.por_produto.map(g => `<tr><td ${td}>${_escHtml(g.descricao)}</td>
+        <td ${td} style="padding:5px 6px;border-bottom:1px solid #ddd;font-size:11.5px;text-align:right"><b>${_relAbNum(g.falta)}</b></td>
+        <td ${td}>${g.pedidos}</td><td ${td}>${_relAbData(g.prazo_mais_proximo)}</td></tr>`).join('')}
+      </tbody></table>`;
+  }
+  return h;
+}
+
+function _relAbRender() {
+  const prev = document.getElementById('rel-ab-preview');
+  if (!prev || !_relAbDados) return;
+  prev.innerHTML = _relAbHtml(_relAbDados,
+    document.getElementById('rel-ab-itens')?.checked, document.getElementById('rel-ab-produto')?.checked);
+}
+
+function imprimirRelatorioAbertos() {
+  if (!_relAbDados) return;
+  const corpo = _relAbHtml(_relAbDados,
+    document.getElementById('rel-ab-itens')?.checked, document.getElementById('rel-ab-produto')?.checked);
+  const titulo = 'Relatório de Pedidos em Aberto';
+  const win = window.open('', '_blank');
+  if (!win) { alert('O navegador bloqueou a janela de impressão. Libere pop-ups para este site.'); return; }
+  win.document.write(`<html><head><title>${titulo}</title><style>@page{size:A4;margin:0}body{font-family:Arial,sans-serif;margin:12mm 12mm 20mm 12mm;color:#111;-webkit-print-color-adjust:exact;print-color-adjust:exact}tr{page-break-inside:avoid}thead{display:table-header-group}.print-footer{position:fixed;bottom:8mm;left:12mm;right:12mm;border-top:1px solid #ddd;padding-top:6px;display:flex;justify-content:space-between;font-size:10px;color:#777;counter-increment:page}.page-number::after{content:counter(page)}</style></head><body>${_getEmpresaHeader(titulo)}${corpo}${typeof _getPrintFooter === 'function' ? _getPrintFooter() : ''}</body></html>`);
+  win.document.close();
+  setTimeout(() => win.print(), 500);
+}
+window.abrirRelatorioAbertos = abrirRelatorioAbertos;
+window.gerarRelatorioAbertos = gerarRelatorioAbertos;
+window.imprimirRelatorioAbertos = imprimirRelatorioAbertos;
+window._relAbRender = _relAbRender;
+
 async function loadPedidos_init() {
+  const btnAcomp = document.getElementById('ptab-acompanhamento');
+  if (btnAcomp) btnAcomp.style.display = (window.usuarioLogado && window.usuarioLogado.role === 'gestor') ? '' : 'none';
+  const btnSac = document.getElementById('ptab-sac');
+  // Pedidos SAC: gestor, ou quem tem a permissão "Pedidos SAC" no Controle de Acesso
+  const _podeSac = (window.usuarioLogado && window.usuarioLogado.role === 'gestor')
+    || ['ver', 'buscar', 'decidir'].some(a => typeof minhasPermissoes === 'object' && minhasPermissoes && minhasPermissoes.pedidos_sac && minhasPermissoes.pedidos_sac[a]);
+  if (btnSac) btnSac.style.display = _podeSac ? '' : 'none';
+  if (window.usuarioLogado && window.usuarioLogado.role === 'expedicao') {
+    ['fila', 'programacao', 'pedidos', 'clientes'].forEach(t => {
+      const b = document.getElementById('ptab-' + t);
+      if (b) b.style.display = 'none';
+    });
+    const linha = document.getElementById('ped-tabs-row');
+    if (linha) linha.style.display = 'none';
+    switchPedidosTab('transportadora');
+    return;
+  }
   await loadFila();
   await checkAlertasPedidos();
+  carregarAvisoSemVendedor();
   try { const svd = await api('/estoque/saldo-vs-demanda'); checkSVDBadge(svd); } catch(e) {}
 }
 
@@ -5281,7 +6406,7 @@ async function checkAlertasPedidos() {
   try {
     const al=await api('/pedidos/alertas/resumo');
     const badge=document.getElementById('nav-pedidos-badge');
-    const total=(al.vencidos||0)+(al.urgentes||0);
+    const total=(window.usuarioLogado && window.usuarioLogado.role==='expedicao') ? 0 : (al.vencidos||0)+(al.urgentes||0);
     if(badge){badge.style.display=total>0?'inline':'none';badge.textContent=total;}
     const dashEl=document.getElementById('dash-alerta-pedidos');
     if(dashEl&&total>0){
@@ -5479,9 +6604,11 @@ function toggleTodasFilas(expandir) {
 }
 
 async function avancarItemStatus(id,novoStatus,qtdTotal) {
-  const qtd=novoStatus==='produzido'||novoStatus==='entregue'?qtdTotal:0;
+  // Só muda a etapa: a quantidade produzida vem dos lançamentos da Produção.
+  // (Antes punha o total do item como produzido sem ter lançamento, e a conferência não batia.)
+  if (novoStatus==='produzido' && !confirm('Marcar este item como PRODUZIDO sem lançar a produção?\n\nA quantidade produzida continua sendo a dos lançamentos. Para registrar o que foi feito, use o lançamento de Produção.')) return;
   try {
-    await api('/pedidos/itens/'+id+'/status','PUT',{status:novoStatus,qtd_produzida:qtd});
+    await api('/pedidos/itens/'+id+'/status','PUT',{status:novoStatus});
     showAlert('Status atualizado!');
     loadFila();
     checkAlertasPedidos();
@@ -5551,7 +6678,7 @@ async function loadPedidos() {
   _popularFiltroVendedores(rows, vendF);
 
   // Filtro de situação (usa o status real derivado da produção)
-  if (sit === 'ativos') rows = rows.filter(p => statusDe(p) !== 'entregue');
+  if (sit === 'ativos') rows = rows.filter(p => !['entregue', 'retirado'].includes(statusDe(p)));
   else if (sit) rows = rows.filter(p => statusDe(p) === sit);
 
   // Filtro de marca (marca dos produtos vinculados aos itens)
@@ -5599,13 +6726,13 @@ async function loadPedidos() {
         : ` <span title="Itens de revenda já separados" style="display:inline-block;font-size:10px;font-weight:600;background:var(--surface2);color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:1px 6px;margin-left:4px;white-space:nowrap">📦 revenda ✓</span>`;
     }
     return `<tr>
-      <td><strong>${p.numero_pedido}</strong></td>
+      <td style="white-space:nowrap"><strong>${p.numero_pedido}</strong>${_seloNovo(p)}</td>
       <td>${p.cliente_nome}${revBadge}</td>
       <td>${p.vendedor || '—'}</td>
       <td>${fmtDate(p.prazo_entrega)}</td>
-      <td style="color:${diasCor};font-weight:700">${dias<0?'Vencido':dias+'d'}</td>
+      <td style="color:${(p.status_efetivo||p.status)==='em_estoque'?'var(--muted)':diasCor};font-weight:700"${(p.status_efetivo||p.status)==='em_estoque'?' title="Produzido e guardado no estoque do cliente: o prazo não conta mais"':''}>${(p.status_efetivo||p.status)==='em_estoque'?'—':dias<0?'Vencido':dias+'d'}</td>
       <td>${p.itens_produzidos}/${p.total_itens}</td>
-      <td><span class="pill ${STATUS_PILL_PED[p.status_efetivo||p.status]}">${STATUS_LABEL_PED[p.status_efetivo||p.status]}</span></td>
+      <td><span class="pill ${STATUS_PILL_PED[p.status_efetivo||p.status]}">${STATUS_LABEL_PED[p.status_efetivo||p.status]}</span>${(p.marca_divergente||0) > 0 ? `<div style="margin-top:4px"><span class="pill pill-danger" style="cursor:pointer;white-space:nowrap" title="A Produção lançou uma marca que não está no pedido. Abra o pedido e use 🔁 Corrigir marca (ou corrija o pedido), senão o estoque baixa da marca errada." onclick="verDetalhesPedido(${p.id})">⚠ Marca divergente</span></div>` : ''}</td>
       <td class="flex gap-2">
         <button class="btn btn-sm btn-secondary" onclick="verDetalhesPedido(${p.id})">Ver</button>
         <button class="btn btn-sm btn-secondary" title="Imprimir Relatório" onclick="imprimirPedido(${p.id})">🖨️</button>
@@ -5939,6 +7066,7 @@ async function loadSeparacaoProducao() {
         ${separado
           ? `<button class="btn btn-sm btn-secondary" onclick="marcarItemSeparado(${it.item_id}, false)" data-perm-movimentar="estoque">↺ Desfazer</button>`
           : `<button class="btn btn-sm btn-primary" onclick="marcarItemSeparado(${it.item_id}, true)" data-perm-movimentar="estoque">Marcar separado</button>`}
+        <button class="btn btn-sm btn-secondary" onclick="abrirCotacaoPedido(${it.pedido_id})" title="Embalagens do pedido (caixas, medidas e peso)">📦 Embalagens</button>
         <button class="btn btn-sm btn-secondary" onclick="cancelarProgramacaoSeparacaoLista(${it.item_id})" data-perm-deletar="pedidos" title="Cancelar programação">✕</button>
       </div>`;
     }
@@ -5971,6 +7099,7 @@ async function loadSeparacaoProducao() {
             ${separado
               ? `<button class="btn btn-sm btn-secondary" onclick="marcarItemSeparado(${it.item_id}, false)" data-perm-movimentar="estoque">↺ Desfazer</button>`
               : `<button class="btn btn-sm btn-primary" onclick="marcarItemSeparado(${it.item_id}, true)" data-perm-movimentar="estoque">Marcar separado</button>`}
+            <button class="btn btn-sm btn-secondary" onclick="abrirCotacaoPedido(${it.pedido_id})" title="Embalagens do pedido (caixas, medidas e peso)">📦 Embalagens</button>
             <button class="btn btn-sm btn-secondary" onclick="cancelarProgramacaoSeparacaoLista(${it.item_id})" data-perm-deletar="pedidos" title="Cancelar programação">✕</button>
           </div>`;
         }).join('')}
@@ -6028,6 +7157,7 @@ async function verDetalhesPedido(id) {
           const feito = i.status === 'entregue' || i.status === 'produzido';
           return `<tr style="background:rgba(59,130,246,.05)">
             <td>${i.descricao} <span style="margin-left:6px;font-size:11px;padding:1px 7px;border-radius:9px;background:rgba(59,130,246,.15);color:#3b82f6">🛒 Revenda</span></td>
+            <td><span style="font-size:12.5px">${i.produto_nome || ''}</span></td>
             <td>${fmtNum(i.quantidade)} ${i.unidade||''}</td>
             <td><span style="color:var(--muted);font-size:12px">Não produzido — separar do estoque</span></td>
             <td><span class="pill ${feito?STATUS_PILL_PED['entregue']:''}">${feito?'Separado / Entregue':'Pendente'}</span></td>
@@ -6038,17 +7168,93 @@ async function verDetalhesPedido(id) {
         }
         const pct=Math.min(100,Math.round((i.qtd_produzida/i.quantidade)*100));
         const prox=STATUS_NEXT_PED[i.status];
-        return `<tr><td>${i.descricao}</td><td>${fmtNum(i.quantidade)}</td>
+        return `<tr><td>${i.descricao}</td>
+          <td>${i.produto_nome ? `<span style="font-size:12.5px">${i.produto_nome}</span>` : '<span style="color:var(--warn);font-size:12px">sem vínculo</span>'}</td>
+          <td>${fmtNum(i.quantidade)}</td>
           <td><div>${fmtNum(i.qtd_produzida)} (${pct}%)</div><div style="height:4px;background:var(--surface2);border-radius:2px;margin-top:4px;width:80px"><div style="height:100%;width:${pct}%;background:${pct>=100?'var(--success)':'var(--accent)'};border-radius:2px"></div></div></td>
           <td><span class="pill ${STATUS_PILL_PED[i.status]}">${STATUS_LABEL_PED[i.status]}</span></td>
           <td>${prox?`<button class="btn btn-sm btn-secondary" onclick="avancarItemStatus(${i.id},'${prox}',${i.quantidade});closeModal('modal-ped-detalhe');loadPedidos()">${STATUS_NEXT_LABEL_PED[i.status]}</button>`:''}</td>
         </tr>`;
       }).join('')}</tbody></table>
-    </div>`;
+    </div>
+    <div style="margin-top:12px;background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13px">
+      <div style="font-weight:700;margin-bottom:4px">📦 Embalagens do pedido</div>
+      <div id="ped-det-embalagem"></div>
+    </div>
+    <div id="ped-det-prog"></div>`;
   openModal('modal-ped-detalhe');
+  _carregarProgPedido(id);
+  if (typeof resumoCotacaoHTML === 'function') resumoCotacaoHTML(id, document.getElementById('ped-det-embalagem'));
   const btnImprimir = document.getElementById('btn-imprimir-pedido-modal');
   if(btnImprimir) btnImprimir.onclick = () => { imprimirPedido(id); };
+  const btnEnt = document.getElementById('btn-ped-ja-entregue');
+  if (btnEnt) {
+    const pode = _ehGestorLogado() && _podeMarcarEntregue(p.status);
+    btnEnt.style.display = pode ? '' : 'none';
+    btnEnt.onclick = async () => { if (await marcarJaEntregue(p.id, p.numero_pedido)) { closeModal('modal-ped-detalhe'); if (typeof loadPedidos === 'function') loadPedidos(); } };
+  }
+  const btnEst = document.getElementById('btn-ped-estoque-cli');
+  if (btnEst) {
+    const entregueSemNf = p.status === 'entregue' && !String(p.nota_fiscal || '').trim() && !String(p.data_despacho || '').trim();
+    const podeEst = ((_ehGestorLogado() || temPermissao('estoque', 'movimentar') || temPermissao('expedicao', 'despachar')) && p.status === 'produzido')
+      || (_ehGestorLogado() && entregueSemNf);
+    btnEst.style.display = podeEst ? '' : 'none';
+    btnEst.onclick = async () => { if (await guardarNoEstoqueCliente(p.id, p.numero_pedido, p.cliente_nome, entregueSemNf)) { closeModal('modal-ped-detalhe'); if (typeof loadPedidos === 'function') loadPedidos(); } };
+  }
   _carregarHistoricoProducaoPedido(id);
+  _carregarRemessasPedido(id);
+}
+
+// Manda um pedido pronto inteiro para o estoque do cliente (Gestor / Estoque / Expedição)
+async function guardarNoEstoqueCliente(id, num, cliente, eraEntregue) {
+  if (eraEntregue && !confirm(`ATENÇÃO: o pedido ${num} está marcado como ENTREGUE.\n\nUse só se ele NÃO saiu da empresa e está guardado aqui para o cliente. Ele deixa de contar como entregue.`)) return false;
+  if (!confirm(`Guardar o pedido ${num} no ESTOQUE DO CLIENTE${cliente ? ' (' + cliente + ')' : ''}?\n\nTodos os itens (revenda também) entram no estoque do cliente e o pedido sai da fila de frete. O vendedor faz as entregas depois, pela aba "Estoque dos meus clientes".`)) return false;
+  try {
+    const r = await api('/pedidos/' + id + '/guardar-estoque-cliente', 'POST');
+    showAlert('🏷️ ' + r.mensagem);
+    if (document.getElementById('ped-transp-tbody') && document.getElementById('ped-transp-tbody').offsetParent) loadTransportadora();
+    return true;
+  } catch (e) { showAlert(e.message, 'danger'); return false; }
+}
+window.guardarNoEstoqueCliente = guardarNoEstoqueCliente;
+
+// Produção lançada com um produto que não está mais no pedido (marca trocada depois):
+// passa os lançamentos para o produto do pedido, acertando o estoque dos dois.
+async function corrigirMarcaProducao(pedidoId, de, para) {
+  if (!prodEstoqueCache.length) { try { prodEstoqueCache = await api('/estoque/produtos'); } catch (e) {} }
+  const nomeDe = (prodEstoqueCache.find(p => p.id === de) || {}).nome || 'o produto lançado';
+  const nomePara = (prodEstoqueCache.find(p => p.id === para) || {}).nome || 'o produto do pedido';
+  if (!confirm(`Passar a produção deste pedido de ${nomeDe} para ${nomePara}?\n\nUse quando os copos usados na máquina foram ${nomePara}. O estoque é acertado: devolve ao ${nomeDe} e baixa do ${nomePara}.`)) return;
+  try {
+    const r = await api('/pedidos/' + pedidoId + '/trocar-produto-producao', 'POST', { de_produto_id: de, para_produto_id: para });
+    showAlert('✅ ' + r.mensagem);
+    verDetalhesPedido(pedidoId);
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.corrigirMarcaProducao = corrigirMarcaProducao;
+
+// Produto produzido que não estava no pedido, mas faz parte da venda: inclui o item no pedido
+async function incluirProdutoProduzido(pedidoId, produtoId, nome, qtd) {
+  if (!confirm(`Incluir ${nome} no pedido com ${fmtNum(qtd)} un. (a quantidade já produzida)?\n\nO estoque não muda: a baixa já foi feita no lançamento da produção.\nSe o produto foi lançado no pedido errado, use "Corrigir marca" ou edite o lançamento.`)) return;
+  try {
+    const r = await api('/pedidos/' + pedidoId + '/incluir-produto-produzido', 'POST', { produto_id: produtoId });
+    showAlert('✅ ' + r.mensagem);
+    verDetalhesPedido(pedidoId);
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.incluirProdutoProduzido = incluirProdutoProduzido;
+
+// Coluna ML do histórico: só o tamanho ("330 ml", "440/550 ml", "1 L"), nunca o nome inteiro do produto
+function _mlDoProduto(l) {
+  const t = String(l.produto_tamanho || '').trim();
+  if (t && t.length <= 14) return _escHtml(t);
+  const nome = String(l.produto_nome || t || '').toUpperCase();
+  const m = nome.match(/(\d+(?:[.,]\d+)?(?:\s*\/\s*\d+)*)\s*(MLS?|M\b|LITROS?|LTS?|L\b)/);
+  if (m) {
+    const num = m[1].replace(/\s+/g, '');
+    return /^L/.test(m[2]) ? `${num} L` : `${num} ml`;
+  }
+  return '—';
 }
 
 // Quem produziu e quando: lançamentos de produção vinculados a este pedido
@@ -6074,8 +7280,23 @@ async function _carregarHistoricoProducaoPedido(id) {
       return;
     }
     const resumo = hist.resumo || [];
+    const podeCorrigir = temPermissao('producao', 'editar') || temPermissao('pedidos', 'editar');
+    const podeIncluir = (window.usuarioLogado && window.usuarioLogado.role === 'gestor') || temPermissao('pedidos', 'editar');
+    const candidatos = resumo.filter(x => !x.fora_do_pedido && !x.revenda && x.pedido > 0 && x.produzido < x.pedido && x.produto_id);
     const situacao = r => {
-      if (r.fora_do_pedido) return '<span style="color:var(--danger);font-weight:600">⚠ Fora do pedido</span>';
+      if (r.fora_do_pedido) {
+        let h = '<span style="color:var(--danger);font-weight:600">⚠ Fora do pedido</span>';
+        if (podeIncluir && r.produto_id) {
+          h += `<div style="margin-top:6px"><button class="btn btn-sm btn-primary" title="O produto faz parte da venda: inclui no pedido com a quantidade produzida (o estoque não muda)" onclick="incluirProdutoProduzido(${id}, ${r.produto_id}, '${_escHtml(r.produto_nome || '').replace(/'/g, '')}', ${r.produzido || 0})">➕ Incluir no pedido</button></div>`;
+        }
+        if (podeCorrigir && r.produto_id && candidatos.length) {
+          const selId = 'corr-marca-' + r.produto_id;
+          h += candidatos.length === 1
+            ? `<div style="margin-top:6px"><button class="btn btn-sm btn-secondary" title="Os copos usados foram os do pedido: passa a produção para ${_escHtml(candidatos[0].produto_nome || '')}" onclick="corrigirMarcaProducao(${id}, ${r.produto_id}, ${candidatos[0].produto_id})">🔁 Corrigir marca</button></div>`
+            : `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap"><select id="${selId}" style="font-size:12px;padding:4px 6px">${candidatos.map(c => `<option value="${c.produto_id}">${_escHtml(c.produto_nome || '')}</option>`).join('')}</select><button class="btn btn-sm btn-secondary" onclick="corrigirMarcaProducao(${id}, ${r.produto_id}, +document.getElementById('${selId}').value)">🔁 Corrigir marca</button></div>`;
+        }
+        return h;
+      }
       if (r.excedente > 0) return `<span style="color:var(--warn);font-weight:600">Excedeu +${fmtNum(r.excedente)}</span>`;
       if (r.produzido >= r.pedido && r.pedido > 0) return '<span style="color:var(--success);font-weight:600">✔ Completo</span>';
       if (r.produzido > 0) return '<span style="color:var(--warn);font-weight:600">Parcial</span>';
@@ -6097,7 +7318,17 @@ async function _carregarHistoricoProducaoPedido(id) {
           </tr>`).join('')}
         </tbody>
       </table>` : '';
+    // Progresso gravado no item diferente do que foi lançado (ex.: lançamento excluído/editado depois)
+    const diverg = hist.divergente ? resumo.filter(r => r.divergente) : [];
+    const avisoDiverg = diverg.length ? `
+      <div style="margin:10px 16px;padding:10px 12px;border:1px solid var(--warn);border-left:4px solid var(--warn);border-radius:8px;background:rgba(240,180,41,.08);font-size:13px;line-height:1.5">
+        <strong style="color:var(--warn)">⚠ O progresso do pedido não bate com o histórico de produção</strong><br>
+        ${diverg.map(r => `${_escHtml(r.produto_nome || '')}: o pedido marca <strong>${fmtNum(r.gravado)}</strong> produzido, mas os lançamentos somam <strong>${fmtNum(Math.min(r.produzido, r.pedido))}</strong>.`).join('<br>')}
+        <br><span style="color:var(--muted);font-size:12px">Acontece quando um lançamento foi excluído/editado depois, ou o item foi avançado na Fila sem lançar. Acertando, o pedido volta a aceitar o lançamento do que falta.</span>
+        ${podeCorrigir ? `<div style="margin-top:8px"><button class="btn btn-sm btn-primary" onclick="acertarProducaoPedido(${id})">⚙ Acertar pelo histórico</button></div>` : ''}
+      </div>` : '';
     wrap.innerHTML = `
+      ${avisoDiverg}
       ${resumoHtml}
       <div class="table-head"><span class="table-head-title">Histórico de Produção</span></div>
       <table>
@@ -6107,7 +7338,7 @@ async function _carregarHistoricoProducaoPedido(id) {
             <td>${fmtDate(l.data)}</td>
             <td>${l.colaborador_nome}</td>
             <td>${l.maquina_nome}</td>
-            <td title="${l.produto_nome || ''}" style="color:var(--accent2);font-weight:600">${l.produto_tamanho || l.produto_nome || '—'}</td>
+            <td title="${_escHtml(l.produto_nome || '')}" style="color:var(--accent2);font-weight:600;white-space:nowrap">${_mlDoProduto(l)}</td>
             <td style="color:var(--accent);font-weight:600">${l.produto_marca || '—'}</td>
             <td>${fmtNum(l.producao)}</td>
             <td style="color:${l.perda_quantidade > 0 ? 'var(--danger)' : 'inherit'}">${fmtNum(l.perda_quantidade)}</td>
@@ -6120,6 +7351,16 @@ async function _carregarHistoricoProducaoPedido(id) {
     wrap.innerHTML = `<div class="table-head"><span class="table-head-title">Histórico de Produção</span></div><div style="padding:12px;color:var(--danger);font-size:13px">${e.message}</div>`;
   }
 }
+
+async function acertarProducaoPedido(id) {
+  if (!confirm('Acertar o progresso deste pedido pelo histórico de produção?\n\nO "produzido" de cada item passa a ser a soma dos lançamentos. O que faltar volta a ficar liberado para lançar na Produção.')) return;
+  try {
+    const r = await api('/pedidos/' + id + '/sincronizar-producao', 'POST');
+    showAlert(r.mensagem + (r.itens && r.itens.length ? ' — ' + r.itens.map(i => `${i.descricao}: ${fmtNum(i.de)} → ${fmtNum(i.para)}`).join('; ') : ''));
+    if (typeof verDetalhesPedido === 'function') verDetalhesPedido(id);
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.acertarProducaoPedido = acertarProducaoPedido;
 
 async function deletarPedido(id) {
   if(!confirm('Remover pedido?')) return;
@@ -6180,6 +7421,7 @@ async function importarPedidosLote() {
   if (!pedidosArquivosSelecionados.length) { showAlert('Selecione um ou mais arquivos de pedido', 'danger'); return; }
   const btn = document.getElementById('btn-importar-pedido-lote');
   const preview = document.getElementById('pedido-import-preview');
+  window._impOcupado = true;
   try {
     if (btn) { btn.disabled = true; btn.textContent = 'Importando...'; }
     const fd = new FormData();
@@ -6214,6 +7456,7 @@ async function importarPedidosLote() {
       preview.innerHTML = `<strong>Resumo:</strong> ${rs.criados} criado(s), ${rs.duplicados} duplicado(s), ${rs.erros} com erro — de ${rs.total} arquivo(s).<hr style="border-color:rgba(255,255,255,.1)">${linhas}${blocoAlertas}`;
     }
     showAlert(`Importação concluída: ${rs.criados} pedido(s) criado(s).`);
+    if (rs.criados > 0) window._impSalvou = true;
     const dups = (data.resultados || []).filter(it => it.status === 'duplicado').map(it => it.numero_pedido);
     const alertasEstoque = data.alertas_estoque || [];
     let avisoHtml = '';
@@ -6236,6 +7479,7 @@ async function importarPedidosLote() {
   } catch (e) {
     showAlert(e.message || 'Erro ao importar em lote', 'danger');
   } finally {
+    window._impOcupado = false;
     if (btn) { btn.disabled = false; btn.textContent = 'Importar em lote'; }
   }
 }
@@ -6317,6 +7561,7 @@ function handleDropPedidoArquivo(ev) {
 async function importarPedidoArquivo() {
   if (!pedidoArquivoSelecionado) { showAlert('Selecione ou solte um arquivo do pedido', 'danger'); return; }
   const btn = document.getElementById('btn-importar-pedido');
+  window._impOcupado = true;
   try {
     if (btn) { btn.disabled = true; btn.textContent = 'Analisando arquivo...'; }
     const fd = new FormData();
@@ -6331,6 +7576,9 @@ async function importarPedidoArquivo() {
     }
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || 'Erro ao analisar arquivo');
+    // Guarda o arquivo original: ao salvar o pedido ele fica ligado ao pedido (botão PDF abre o original)
+    window._pedidoArquivoToken = data.arquivo_token || null;
+    window._pedidoArquivoNome = data.arquivo_nome || (pedidoArquivoSelecionado && pedidoArquivoSelecionado.name) || null;
     
     // Fechar modal de importação
     closeModal('modal-importar-pedido');
@@ -6353,6 +7601,7 @@ async function importarPedidoArquivo() {
     let obsStr = data.dados_extraidos.observacoes || '';
     obsStr = (obsStr + `\nArquivo importado: ${pedidoArquivoSelecionado.name}`).trim();
     document.getElementById('ped-obs').value = obsStr;
+    if (document.getElementById('ped-info-prod')) document.getElementById('ped-info-prod').value = '';
     
     const clientes = await api('/pedidos/clientes');
     document.getElementById('ped-cliente').innerHTML = clientes.map(c => `<option value="${c.id}">${c.razao_social}${c.nome_fantasia ? ' — ' + c.nome_fantasia : ''}</option>`).join('');
@@ -6381,6 +7630,7 @@ async function importarPedidoArquivo() {
   } catch (e) {
     showAlert(e.message || 'Erro ao importar arquivo', 'danger');
   } finally {
+    window._impOcupado = false;
     if (btn) { btn.disabled = false; btn.textContent = 'Importar e Cadastrar'; }
   }
 }
@@ -6468,12 +7718,14 @@ window.selecionarProdutoPedidoItem = selecionarProdutoPedidoItem;
 window.carregarProdutosEstoque = carregarProdutosEstoque;
 
 async function openModalPedido() {
+  window._pedidoArquivoToken = null; window._pedidoArquivoNome = null;
   pedidoItens=[];
   document.getElementById('ped-id').value='';
   document.getElementById('ped-numero').value='';
   document.getElementById('ped-prazo').value='';
   document.getElementById('ped-vendedor').value='';
   document.getElementById('ped-obs').value='';
+  if (document.getElementById('ped-info-prod')) document.getElementById('ped-info-prod').value='';
   document.getElementById('ped-precisa-pintura').checked = false;
   document.getElementById('ped-precisa-pintura').dataset.original = '0';
   const clientes=await api('/pedidos/clientes');
@@ -6738,6 +7990,8 @@ async function editPedido(id) {
   
   document.getElementById('ped-vendedor').value = p.vendedor || '';
   document.getElementById('ped-obs').value = p.observacoes || '';
+  const _infoProd = document.getElementById('ped-info-prod');
+  if (_infoProd) _infoProd.value = p.info_observacao || '';
   document.getElementById('ped-precisa-pintura').checked = !!p.precisa_pintura;
   document.getElementById('ped-precisa-pintura').dataset.original = p.precisa_pintura ? '1' : '0';
   
@@ -6794,6 +8048,8 @@ async function salvarPedido() {
   const precisaPinturaOriginal = precisaPinturaEl.dataset.original === '1';
 
   const body={numero_pedido:document.getElementById('ped-numero').value,cliente_id:+document.getElementById('ped-cliente').value,prazo_entrega:document.getElementById('ped-prazo').value,vendedor:document.getElementById('ped-vendedor').value,observacoes:document.getElementById('ped-obs').value,itens:pedidoItens.filter(i=>i.descricao.trim()),precisa_pintura:precisaPinturaAgora};
+  const _infoProdEl = document.getElementById('ped-info-prod');
+  if (_infoProdEl) body.info_producao = _infoProdEl.value;
   if(!body.numero_pedido){showPopup('⚠️ Falta o número do pedido', 'O número do pedido não foi preenchido (comum quando a importação não conseguiu identificar automaticamente). Preencha o campo "Número do Pedido" antes de salvar.');return;}
   if(!body.prazo_entrega){showPopup('⚠️ Falta o prazo de entrega', 'Preencha o campo "Prazo de Entrega" antes de salvar.');return;}
   if(!body.itens.length){showPopup('⚠️ Nenhum item no pedido', 'Adicione ao menos um item antes de salvar.');return;}
@@ -6810,7 +8066,6 @@ async function salvarPedido() {
       if (!(o.qtd_produzida > 0)) return;
       const atual = body.itens.find(i => i.id === o.id);
       if (!atual) perdas.push(`"${o.descricao}" foi removido (já tinha ${fmtNum(o.qtd_produzida)} produzidos)`);
-      else if (atual.produto_id !== o.produto_id) perdas.push(`"${o.descricao}" mudou de produto (já tinha ${fmtNum(o.qtd_produzida)} produzidos do produto anterior)`);
     });
     if (perdas.length && !confirm('Atenção: esta edição mexe em itens que já têm produção lançada:\n\n• ' + perdas.join('\n• ') + '\n\nDeseja salvar mesmo assim?')) return;
   }
@@ -6818,8 +8073,28 @@ async function salvarPedido() {
     if(id) {
       await api('/pedidos/' + id, 'PUT', body);
       showAlert('Pedido atualizado!');
+      // Item com produção lançada que mudou de produto (ex.: troca de marca): oferece trocar também na produção
+      const trocas = [];
+      (pedidoItensOriginais || []).forEach(o => {
+        if (!(o.qtd_produzida > 0) || !o.produto_id) return;
+        const atual = body.itens.find(i => i.id === o.id);
+        if (atual && atual.produto_id && atual.produto_id !== o.produto_id && !trocas.some(t => t.de === o.produto_id && t.para === atual.produto_id))
+          trocas.push({ de: o.produto_id, para: atual.produto_id, desc: o.descricao, qtd: o.qtd_produzida });
+      });
+      if (trocas.length && !prodEstoqueCache.length) { try { prodEstoqueCache = await api('/estoque/produtos'); } catch (e) {} }
+      for (const t of trocas) {
+        const nomeDe = (prodEstoqueCache.find(p => p.id === t.de) || {}).nome || 'produto anterior';
+        const nomePara = (prodEstoqueCache.find(p => p.id === t.para) || {}).nome || 'novo produto';
+        if (confirm(`O item "${t.desc}" já tem ${fmtNum(t.qtd)} produzidos como ${nomeDe}.\n\nTrocar também na produção para ${nomePara}?\n\nO estoque é acertado: devolve ao ${nomeDe} e baixa do ${nomePara}.\nResponda Cancelar se os copos usados foram mesmo ${nomeDe}.`)) {
+          try { const r = await api('/pedidos/' + id + '/trocar-produto-producao', 'POST', { de_produto_id: t.de, para_produto_id: t.para }); showAlert('✅ ' + r.mensagem); }
+          catch (e) { showAlert('Pedido salvo, mas a produção não foi trocada: ' + e.message, 'danger'); }
+        }
+      }
     } else {
+      if (window._pedidoArquivoToken) { body.arquivo_token = window._pedidoArquivoToken; body.arquivo_nome = window._pedidoArquivoNome; }
       const resp = await api('/pedidos/','POST',body);
+      window._ultimoPedidoCriadoId = resp && resp.id;
+      window._pedidoArquivoToken = null; window._pedidoArquivoNome = null;
       const alertas = (resp && resp.alertas_estoque) || [];
       if (alertas.length) {
         showAlert('Pedido salvo! ⚠️ Estoque insuficiente: '
@@ -6828,7 +8103,13 @@ async function salvarPedido() {
         showAlert('Pedido salvo!');
       }
     }
+    window._impSalvou = true;
     closeModal('modal-pedido');
+    if (!id && window._ultimoPedidoCriadoId) {
+      const stP = await _progStatus();
+      if (stP.campos_pedido) { window._impOcupado = true; abrirProgInfo(window._ultimoPedidoCriadoId, true).finally(() => { window._impOcupado = false; }); }
+    }
+    if (window._modoImportarVendedor) return;
     loadFila();
     loadPedidos();
     checkAlertasPedidos();
@@ -6853,13 +8134,14 @@ async function salvarPedido() {
 }
 
 async function loadClientes() {
+  loadClientesNovos();
   const busca=document.getElementById('ped-busca-cliente')?.value||'';
   let url='/pedidos/clientes';if(busca) url+='?busca='+encodeURIComponent(busca);
   const rows=await api(url);
   const tbody=document.getElementById('ped-clientes-tbody');
   if(!tbody) return;
   tbody.innerHTML=rows.map(c=>`<tr>
-    <td><strong>${c.razao_social}</strong></td>
+    <td><strong>${c.razao_social}</strong>${c.estoque_programado ? ' <span class="pill pill-warn" title="Cliente com estoque programado" style="font-size:11px">📦 Estoque</span>' : ''}</td>
     <td>${nomeFantasiaCurto(c)}</td>
     <td>${c.cnpj?c.cnpj.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/,'$1.$2.$3/$4-$5'):'—'}</td>
     <td>${c.cidade?c.cidade+'/'+c.uf:'—'}</td>
@@ -6871,9 +8153,119 @@ async function loadClientes() {
   </tr>`).join('');
 }
 
+// ─── CLIENTES NOVOS (primeiro pedido no mês) ────────────────────────────────
+const _MESES_PT = ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+const _nomeMes = m => m ? `${_MESES_PT[+m.slice(5, 7) - 1]} ${m.slice(0, 4)}` : '';
+const _mesSomar = (m, n) => { let a = +m.slice(0, 4), k = +m.slice(5, 7) - 1 + n; a += Math.floor(k / 12); k = ((k % 12) + 12) % 12; return `${a}-${String(k + 1).padStart(2, '0')}`; };
+let _cliNovosMes = null, _cliNovosAberto = true;
+async function loadClientesNovos(nav) {
+  const el = document.getElementById('ped-clientes-novos');
+  if (!el) return;
+  const hoje = new Date().toISOString().slice(0, 7);
+  _cliNovosMes = nav ? _mesSomar(_cliNovosMes || hoje, nav) : (_cliNovosMes || hoje);
+  let d;
+  try { d = await api('/pedidos/clientes-novos?mes=' + _cliNovosMes); } catch (e) { el.innerHTML = ''; return; }
+  const max = Math.max(1, ...d.serie.map(x => x.qtd));
+  const barras = d.serie.map(x => `<div title="${_nomeMes(x.mes)}: ${x.qtd}" style="display:flex;flex-direction:column;align-items:center;gap:4px;flex:1;min-width:34px">
+      <span style="font-size:11px;font-weight:700">${x.qtd}</span>
+      <div style="width:100%;max-width:34px;height:${Math.round(6 + 54 * x.qtd / max)}px;background:${x.mes === _cliNovosMes ? 'var(--accent)' : 'rgba(20,184,166,.55)'};border-radius:4px 4px 0 0"></div>
+      <span style="font-size:10px;color:var(--muted);text-transform:capitalize">${_MESES_PT[+x.mes.slice(5, 7) - 1].slice(0, 3)}</span></div>`).join('');
+  const porVend = d.por_vendedor.map(v => `<tr><td>${_escHtml(v.vendedor)}</td><td style="text-align:right;font-weight:700">${v.qtd}</td><td style="text-align:right">${fmtBRL(v.valor)}</td></tr>`).join('')
+    || '<tr><td colspan="3" style="color:var(--muted);text-align:center;padding:12px">—</td></tr>';
+  const lista = d.clientes.map(c => `<tr>
+      <td><strong>${_escHtml(c.cliente_nome)}</strong>${_seloNovo({ cliente_novo: 1 })}<div style="font-size:11px;color:var(--muted)">${_escHtml([c.cidade, c.uf].filter(Boolean).join('/'))}</div></td>
+      <td>${_escHtml(c.numero_pedido)}</td><td>${_escHtml(c.vendedor_nome)}</td><td>${fmtDate(String(c.created_at || '').slice(0, 10))}</td>
+      <td style="text-align:right">${fmtBRL(c.valor_total)}</td><td><span class="pill ${STATUS_PILL_PED[c.status] || ''}">${STATUS_LABEL_PED[c.status] || _escHtml(c.status)}</span></td></tr>`).join('')
+    || '<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:16px">Nenhum cliente novo neste mês</td></tr>';
+  const atual = _cliNovosMes >= hoje;
+  el.innerHTML = `<div class="table-wrap" style="margin-bottom:18px">
+    <div class="table-head" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <div><span class="table-head-title">🆕 Clientes novos — ${d.clientes.length} em <span style="text-transform:capitalize">${_nomeMes(_cliNovosMes)}</span></span>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px">Clientes que fizeram o primeiro pedido no mês (entregas do estoque do cliente não contam)</div></div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="btn btn-sm btn-secondary" aria-label="Mês anterior" onclick="loadClientesNovos(-1)">◀</button>
+        <button class="btn btn-sm btn-secondary" aria-label="Próximo mês" ${atual ? 'disabled' : ''} onclick="loadClientesNovos(1)">▶</button>
+        <button class="btn btn-sm btn-secondary" onclick="_cliNovosAberto=!_cliNovosAberto;loadClientesNovos()">${_cliNovosAberto ? 'Ocultar' : 'Mostrar'}</button>
+      </div>
+    </div>
+    ${_cliNovosAberto ? `<div style="display:grid;grid-template-columns:minmax(220px,1fr) minmax(240px,1.2fr);gap:16px;padding:14px 16px;align-items:end">
+      <div><div style="font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.8px;margin-bottom:8px">ÚLTIMOS 6 MESES</div><div style="display:flex;gap:8px;align-items:flex-end;height:96px">${barras}</div></div>
+      <div><div style="font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.8px;margin-bottom:6px">POR VENDEDOR</div>
+        <table><thead><tr><th style="position:static">Vendedor</th><th style="position:static;text-align:right">Clientes</th><th style="position:static;text-align:right">Valor</th></tr></thead><tbody>${porVend}</tbody></table></div>
+    </div>
+    <div style="overflow-x:auto"><table><thead><tr><th style="position:static">Cliente</th><th style="position:static">1º pedido</th><th style="position:static">Vendedor</th><th style="position:static">Data</th><th style="position:static;text-align:right">Valor</th><th style="position:static">Etapa</th></tr></thead><tbody>${lista}</tbody></table></div>` : ''}
+  </div>`;
+}
+window.loadClientesNovos = loadClientesNovos;
+
+// ─── LIMPEZA DE PEDIDOS ANTIGOS (Gestor) ────────────────────────────────────
+let _limpezaLista = [];
+async function abrirLimpezaPedidos() {
+  let m = document.getElementById('modal-limpeza');
+  if (!m) {
+    m = document.createElement('div'); m.className = 'modal-overlay'; m.id = 'modal-limpeza';
+    m.innerHTML = `<div class="modal" style="max-width:980px;width:96vw;max-height:92vh;overflow-y:auto">
+      <div class="modal-title">🧹 Limpeza de pedidos antigos</div>
+      <div style="font-size:13px;color:var(--muted);margin-bottom:12px;line-height:1.5">Pedidos lançados <strong>antes da data</strong> que ainda estão no meio do fluxo (aberto, em produção, produzido, aguardando NF/retirada).
+        Os que já saíram por fora do sistema podem ser marcados de uma vez como <strong>entregues</strong>. Nada é apagado; fica registrado na auditoria.</div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+        <label for="limp-antes" style="font-size:13px">Lançados antes de</label><input type="date" id="limp-antes" style="max-width:170px">
+        <button class="btn btn-sm btn-secondary" onclick="carregarLimpeza()">🔍 Buscar</button>
+        <label style="font-size:13px;margin-left:auto;display:flex;gap:6px;align-items:center"><input type="checkbox" id="limp-todos" onchange="document.querySelectorAll('.limp-ck').forEach(c=>c.checked=this.checked);_limpezaContar()"> Selecionar todos</label>
+      </div>
+      <div id="limp-lista" style="max-height:52vh;overflow:auto"></div>
+      <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span id="limp-contagem" style="font-size:13px;color:var(--muted)"></span>
+        <div style="display:flex;gap:8px"><button class="btn btn-secondary" onclick="closeModal('modal-limpeza')">Cancelar</button>
+        <button class="btn btn-primary" onclick="confirmarLimpeza()">✓ Marcar selecionados como entregues</button></div>
+      </div></div>`;
+    document.body.appendChild(m);
+  }
+  document.getElementById('limp-antes').value = (_prazosParados && _prazosParados.mostrar_desde) || new Date().toISOString().slice(0, 10);
+  openModal('modal-limpeza');
+  carregarLimpeza();
+}
+window.abrirLimpezaPedidos = abrirLimpezaPedidos;
+async function carregarLimpeza() {
+  const el = document.getElementById('limp-lista');
+  el.innerHTML = '<p style="color:var(--muted)">Carregando...</p>';
+  let d;
+  try { d = await api('/pedidos/limpeza/candidatos?antes=' + encodeURIComponent(document.getElementById('limp-antes').value || '')); }
+  catch (e) { el.innerHTML = `<p style="color:var(--danger)">${_escHtml(e.message)}</p>`; return; }
+  _limpezaLista = d.pedidos || [];
+  document.getElementById('limp-todos').checked = false;
+  el.innerHTML = _limpezaLista.length ? `<table><thead><tr><th></th><th>Pedido</th><th>Cliente</th><th>Vendedor</th><th>Lançado</th><th>Etapa</th><th>Parado</th><th style="text-align:right">Valor</th></tr></thead><tbody>
+    ${_limpezaLista.map(p => `<tr><td><input type="checkbox" class="limp-ck" value="${p.id}" aria-label="Selecionar pedido ${_escHtml(p.numero_pedido)}" onchange="_limpezaContar()"></td>
+      <td><strong>${_escHtml(p.numero_pedido)}</strong></td><td>${_escHtml(p.cliente_nome)}</td><td>${_escHtml(p.vendedor_nome)}</td>
+      <td>${fmtDate(String(p.created_at || '').slice(0, 10))}</td><td><span class="pill ${STATUS_PILL_PED[p.status] || ''}">${STATUS_LABEL_PED[p.status] || _escHtml(p.status || 'aberto')}</span></td>
+      <td>${_seloDiasEtapa(p.dias_na_etapa)}</td><td style="text-align:right">${fmtBRL(p.valor_total)}</td></tr>`).join('')}</tbody></table>`
+    : '<p style="color:var(--muted);padding:12px">✅ Nenhum pedido antigo parado no fluxo antes dessa data.</p>';
+  _limpezaContar();
+}
+window.carregarLimpeza = carregarLimpeza;
+function _limpezaContar() {
+  const n = document.querySelectorAll('.limp-ck:checked').length;
+  const el = document.getElementById('limp-contagem');
+  if (el) el.textContent = `${n} de ${_limpezaLista.length} selecionado(s)`;
+}
+window._limpezaContar = _limpezaContar;
+async function confirmarLimpeza() {
+  const ids = [...document.querySelectorAll('.limp-ck:checked')].map(c => +c.value);
+  if (!ids.length) { showAlert('Selecione pelo menos um pedido', 'danger'); return; }
+  if (!confirm(`Marcar ${ids.length} pedido(s) como ENTREGUE(S)?\n\nUse só para pedidos que já saíram por fora do sistema.`)) return;
+  try {
+    const r = await api('/pedidos/limpeza/marcar-entregue', 'POST', { ids });
+    showAlert(r.mensagem);
+    carregarLimpeza();
+    if (document.getElementById('ped-transp-filtro')) loadTransportadora();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.confirmarLimpeza = confirmarLimpeza;
+
 function openModalCliente(){
   ['cnpj','razao','fantasia','ie','email','telefone','cep','numero','logradouro','bairro','complemento','cidade','uf','obs'].forEach(f=>{const el=document.getElementById('cli-'+f);if(el)el.value='';});
   document.getElementById('cli-id').value='';
+  const ckEp=document.getElementById('cli-estoque-programado'); if(ckEp) ckEp.checked=false;
   document.getElementById('modal-cli-title').textContent='Cadastrar Cliente';
   openModal('modal-cliente');
 }
@@ -6885,6 +8277,7 @@ async function editCliente(id) {
   setV('ie',c.ie);setV('email',c.email);setV('telefone',c.telefone);setV('cep',c.cep);
   setV('numero',c.numero);setV('logradouro',c.logradouro);setV('bairro',c.bairro);
   setV('complemento',c.complemento);setV('cidade',c.cidade);setV('uf',c.uf);setV('obs',c.observacoes);
+  const ckEp=document.getElementById('cli-estoque-programado'); if(ckEp) ckEp.checked=!!c.estoque_programado;
   document.getElementById('modal-cli-title').textContent='Editar Cliente';
   openModal('modal-cliente');
 }
@@ -6935,6 +8328,7 @@ async function salvarCliente() {
   const getV=k=>{const el=document.getElementById('cli-'+k);return el?el.value:'';};
   const fantasia = (getV('fantasia').trim()) || _abreviarRazao(getV('razao'));
   const body={cnpj:getV('cnpj').replace(/\D/g,''),razao_social:getV('razao'),nome_fantasia:fantasia,ie:getV('ie'),email:getV('email'),telefone:getV('telefone'),cep:getV('cep').replace(/\D/g,''),logradouro:getV('logradouro'),numero:getV('numero'),complemento:getV('complemento'),bairro:getV('bairro'),cidade:getV('cidade'),uf:getV('uf'),observacoes:getV('obs')};
+  const ckEp=document.getElementById('cli-estoque-programado'); if(ckEp) body.estoque_programado = ckEp.checked ? 1 : 0;
   if(!body.razao_social){showAlert('Informe a razão social','danger');return;}
   const id=getV('id');
   try {
@@ -6955,7 +8349,7 @@ async function deletarCliente(id){
 // ─── EMPRESA ──────────────────────────────────────────────────────────────────
 
 async function loadEmpresa() {
-  const campos = ['nome','cnpj','telefone','email','cep','numero','logradouro','bairro','complemento','cidade','uf'];
+  const campos = ['nome','cnpj','telefone','email','cep','numero','logradouro','bairro','complemento','cidade','uf','frete_divisor'];
   try {
     const r = await fetch(API + '/configuracoes/empresa', { cache: 'no-store' });
     const dados = await r.json();
@@ -6981,7 +8375,7 @@ async function loadEmpresa() {
 }
 
 async function salvarEmpresa() {
-  const campos = ['nome','cnpj','telefone','email','cep','numero','logradouro','bairro','complemento','cidade','uf'];
+  const campos = ['nome','cnpj','telefone','email','cep','numero','logradouro','bairro','complemento','cidade','uf','frete_divisor'];
   const alertEl = document.getElementById('empresa-alert');
   const body = {};
 
@@ -7176,10 +8570,66 @@ document.addEventListener('DOMContentLoaded', async () => {
   await carregarMetaGlobal();
   loadTopbarWidgets();
   const params = new URLSearchParams(window.location.search);
+  if (params.get('importar') === '1' && window.usuarioLogado && window.usuarioLogado.role === 'comercial') {
+    iniciarModoImportarVendedor();
+    return;
+  }
+  if (params.get('editar') && window.usuarioLogado && window.usuarioLogado.role === 'comercial') {
+    iniciarModoImportarVendedor(parseInt(params.get('editar')));
+    return;
+  }
+  if (params.get('prog') && window.usuarioLogado && window.usuarioLogado.role === 'comercial') {
+    iniciarModoImportarVendedor(null, parseInt(params.get('prog')));
+    return;
+  }
   const paginaSolicitada = params.get('page') || params.get('pagina');
   const paginaInicial = (paginaSolicitada && paginasLiberadas.includes(paginaSolicitada)) ? paginaSolicitada : (paginasLiberadas[0] || 'dashboard');
   showPage(paginaInicial);
 });
+
+// ─── MODO IMPORTAÇÃO DO VENDEDOR ──────────────────────────────────────────────
+// O portal /comercial abre o painel em /?importar=1: o vendedor usa exatamente a
+// mesma importação da tela de Pedidos (Importar e Cadastrar com a tela de
+// confirmação, ou Importar em lote). Ao terminar ou cancelar, volta para /comercial.
+window._impOcupado = false;
+function iniciarModoImportarVendedor(editarId, progId) {
+  window._modoImportarVendedor = true;
+  const editando = !!editarId;
+  document.body.classList.add('sem-sidebar');
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  const pg = document.getElementById('page-pedidos');
+  if (pg) {
+    pg.classList.add('active');
+    Array.from(pg.children).forEach(ch => { ch.style.display = 'none'; });
+    const ban = document.createElement('div');
+    ban.id = 'vend-modo-cartao';
+    ban.style.display = 'none';   // só aparece se a tela não abrir sozinha
+    ban.innerHTML = `<div class="card" style="max-width:640px;margin:40px auto;text-align:center">
+      <div style="font-family:var(--font-head);font-weight:700;font-size:18px;margin-bottom:8px">${editando ? '✏️ Edição de pedido' : '📥 Importação de pedido'}</div>
+      <div style="font-size:13px;color:var(--muted);margin-bottom:16px">Ao salvar ou cancelar, você volta para Meus Pedidos.</div>
+      <div class="flex gap-2" style="justify-content:center">
+        <button class="btn btn-primary" onclick="${editando ? `editPedido(${editarId})` : 'openModalImportarPedido()'}">${editando ? 'Abrir pedido' : 'Abrir importação'}</button>
+        <button class="btn btn-secondary" onclick="window.location.href='/comercial'">← Voltar para Meus Pedidos</button>
+      </div></div>`;
+    pg.appendChild(ban);
+  }
+  const titulo = document.getElementById('page-title');
+  if (titulo) titulo.textContent = editando ? 'Editar Pedido' : 'Importar Pedido';
+  const mostrarCartao = () => { const c = document.getElementById('vend-modo-cartao'); if (c) c.style.display = ''; };
+  if (progId) { abrirProgInfo(progId, false).catch(e => { showAlert(e.message || 'Não foi possível abrir', 'danger'); mostrarCartao(); }); }
+  else if (editando) editPedido(editarId).catch(e => { showAlert(e.message || 'Não foi possível abrir o pedido', 'danger'); mostrarCartao(); });
+  else { try { openModalImportarPedido(); } catch (e) { mostrarCartao(); } }
+  setTimeout(() => { if (!document.querySelector('.modal-overlay.open')) mostrarCartao(); }, 2500);
+  let vazios = 0, abriu = false;
+  setInterval(() => {
+    const aberto = document.querySelector('.modal-overlay.open') || document.getElementById('popup-overlay-dyn');
+    if (aberto) { abriu = true; vazios = 0; return; }
+    if (!abriu || window._impOcupado) { vazios = 0; return; }
+    vazios++;
+    if (vazios >= 3) window.location.href = '/comercial' + (window._impSalvou ? (editando ? '?editado=1' : '?importado=1') : '');
+  }, 400);
+}
+window.iniciarModoImportarVendedor = iniciarModoImportarVendedor;
 
 // ─── GRÁFICOS ─────────────────────────────────────────────────────────────────
 
@@ -8192,7 +9642,7 @@ async function gerarCodigoProdutoAutomatico(categoriaId, excluirId = '') {
 
 function switchEstoqueTab(tab) {
   estoqueTabAtual = tab || 'produtos';
-  ['produtos', 'separacao', 'movimentacoes', 'perdas', 'categorias'].forEach(t => {
+  ['produtos', 'separacao', 'movimentacoes', 'perdas', 'estcliente', 'categorias'].forEach(t => {
     const pane = document.getElementById('est-tab-' + t);
     const btn = document.getElementById('tab-' + t);
     if (pane) pane.style.display = (t === estoqueTabAtual) ? '' : 'none';
@@ -8209,6 +9659,7 @@ function switchEstoqueTab(tab) {
   }
   if (estoqueTabAtual === 'perdas') loadPerdas();
   if (estoqueTabAtual === 'categorias') loadCategoriasEstoque();
+  if (estoqueTabAtual === 'estcliente' && typeof ecMontar === 'function') ecMontar('ec-painel-adm');
 }
 
 async function loadEstoque() {
@@ -8396,6 +9847,7 @@ async function openModalProduto() {
   _setVal('est-prod-emb-larg', '0');
   _setVal('est-prod-emb-alt', '0');
   _setVal('est-prod-emb-peso', '0');
+  _setVal('est-prod-emb-qtd', '0');
   const ti = document.getElementById('modal-prod-est-title'); if (ti) ti.textContent = 'Cadastrar Produto';
   openModal('modal-produto');
 }
@@ -8417,6 +9869,7 @@ async function editProduto(id) {
   _setVal('est-prod-emb-larg', p.embalagem_largura || 0);
   _setVal('est-prod-emb-alt', p.embalagem_altura || 0);
   _setVal('est-prod-emb-peso', p.embalagem_peso || 0);
+  _setVal('est-prod-emb-qtd', p.embalagem_qtd || 0);
   const ti = document.getElementById('modal-prod-est-title'); if (ti) ti.textContent = 'Editar Produto';
   openModal('modal-produto');
 }
@@ -8436,7 +9889,8 @@ async function salvarProduto() {
     embalagem_comprimento: _numVal('est-prod-emb-comp'),
     embalagem_largura: _numVal('est-prod-emb-larg'),
     embalagem_altura: _numVal('est-prod-emb-alt'),
-    embalagem_peso: _numVal('est-prod-emb-peso')
+    embalagem_peso: _numVal('est-prod-emb-peso'),
+    embalagem_qtd: _numVal('est-prod-emb-qtd')
   };
   if (!body.nome) { showAlert('Informe o nome do produto', 'danger'); return; }
   try {
@@ -8500,6 +9954,12 @@ function toggleMovTipo() {
   if (fornecedor) fornecedor.style.display = show ? '' : 'none';
   if (custo) custo.style.display = show ? '' : 'none';
   if (nfCaixa) nfCaixa.style.display = show ? 'grid' : 'none';
+  const mot = document.getElementById('est-mov-motivo');
+  if (mot) {
+    mot.placeholder = tipo === 'ajuste' ? 'Obrigatório: por que o saldo está sendo ajustado? (ex.: contagem física)' : '';
+    const lab = mot.parentElement && mot.parentElement.querySelector('label');
+    if (lab) lab.textContent = tipo === 'ajuste' ? 'Motivo do ajuste *' : 'Motivo / Observação';
+  }
   onDigitaNumeroNF();
 }
 
@@ -8549,7 +10009,12 @@ async function salvarMovimentacao() {
     data: _getVal('est-mov-data') || new Date().toISOString().slice(0,10)
   };
   if (!body.produto_id) { showAlert('Selecione o produto', 'danger'); return; }
-  if (!body.quantidade || body.quantidade <= 0) { showAlert('Informe a quantidade', 'danger'); return; }
+  if (body.tipo === 'ajuste' ? !(body.quantidade >= 0) : (!body.quantidade || body.quantidade <= 0)) { showAlert('Informe a quantidade', 'danger'); return; }
+  if (body.tipo === 'ajuste' && body.motivo.length < 3) {
+    showAlert('Informe o motivo do ajuste (ex.: contagem física, quebra encontrada)', 'danger');
+    const el = document.getElementById('est-mov-motivo'); if (el) el.focus();
+    return;
+  }
   try {
     await api('/estoque/movimentacoes', 'POST', body);
     closeModal('modal-movimentacao');
@@ -8633,14 +10098,19 @@ async function loadMovimentacoes() {
     tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:28px">Nenhuma movimentação registrada</td></tr>';
     return;
   }
-  const labels = {entrada:'Entrada', saida:'Saída', perda:'Perda', ajuste:'Ajuste', sobra:'Sobra'};
-  tbody.innerHTML = movs.map(m => `
-    <tr>
+  const labels = {entrada:'Entrada', saida:'Saída', perda:'Perda', ajuste:'Ajuste', sobra:'Sobra', estorno:'↩ Estorno'};
+  const pills = {entrada:'pill-success', sobra:'pill-success', perda:'pill-danger', ajuste:'pill-warn', estorno:'pill-info'};
+  tbody.innerHTML = movs.map(m => {
+    const det = [m.motivo, (m.observacao && m.observacao !== m.motivo) ? m.observacao : ''].filter(Boolean).join(' · ');
+    const sobe = Number(m.saldo_posterior || 0) >= Number(m.saldo_anterior || 0);
+    return `
+    <tr${m.tipo === 'estorno' ? ' style="background:rgba(59,130,246,.06)"' : ''}>
       <td>${fmtDate(m.data)}</td>
       <td>${m.produto_codigo || '—'}</td>
       <td>${m.produto_nome || '—'}</td>
       <td>
-        <span class="pill">${labels[m.tipo] || m.tipo}</span>
+        <span class="pill ${pills[m.tipo] || ''}">${labels[m.tipo] || m.tipo}${m.tipo === 'estorno' ? (sobe ? ' (devolvido)' : ' (baixado)') : ''}</span>
+        ${det ? `<small style="display:block;color:var(--muted);margin-top:2px;max-width:340px;white-space:normal">${_escHtml(det)}</small>` : ''}
         ${m.nota_fiscal ? `<small style="display:block;color:var(--muted);margin-top:2px">NF: ${m.nota_fiscal}</small>` : ''}
         ${m.nota_fiscal_chave ? `<small style="display:block;color:var(--muted);margin-top:2px" title="${m.nota_fiscal_chave}">Chave: ${m.nota_fiscal_chave.slice(0,8)}...${m.nota_fiscal_chave.slice(-6)}</small>` : ''}
       </td>
@@ -8648,8 +10118,9 @@ async function loadMovimentacoes() {
       <td>${fmtNum(m.saldo_anterior || 0)}</td>
       <td>${fmtNum(m.saldo_posterior || 0)}</td>
       <td>${m.responsavel || '—'}</td>
-      <td>${temPermissao('estoque', 'deletar') ? `<button class="btn btn-sm btn-danger" onclick="deletarMovimentacao(${m.id})">✕</button>` : ''}</td>
-    </tr>`).join('');
+      <td>${temPermissao('estoque', 'deletar') && m.tipo !== 'estorno' && !m.producao_diaria_id ? `<button class="btn btn-sm btn-danger" title="Excluir: o saldo volta e fica uma linha de estorno no extrato" onclick="deletarMovimentacao(${m.id})">✕</button>` : ''}</td>
+    </tr>`;
+  }).join('');
 }
 
 let _movNfBuscaTimer = null;
@@ -8781,11 +10252,12 @@ function gerarRelatorioMovimentacoes() {
 }
 
 async function deletarMovimentacao(id) {
-  if (!confirm('Remover esta movimentação? O saldo atual não será recalculado automaticamente.')) return;
+  if (!confirm('Excluir esta movimentação?\n\nO saldo volta ao que era sem ela e fica uma linha de ESTORNO no extrato, com o seu nome.')) return;
   try {
     await api('/estoque/movimentacoes/' + id, 'DELETE');
-    showAlert('Movimentação removida.');
+    showAlert('Movimentação excluída — estorno registrado no extrato.');
     await loadMovimentacoes();
+    if (typeof loadProdutos === 'function') await loadProdutos();
   } catch(e) { showAlert(e.message, 'danger'); }
 }
 
@@ -9050,12 +10522,25 @@ async function buscarCEPEmpresa() {
   return buscarCEPEmp();
 }
 
-async function fazerBackup() {
+async function carregarInfoBackup() {
+  const el = document.getElementById('backup-info');
+  if (!el) return;
   try {
-    const r = await fetch(API + '/backup');
+    const d = await api('/backup/info');
+    const mb = b => (b / 1048576).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' MB';
+    el.textContent = `Inclui ${d.notas_fiscais} PDF(s) de nota fiscal${d.pedidos_originais ? ', ' + d.pedidos_originais + ' pedido(s) original(is)' : ''}${d.outros_arquivos ? ' e ' + d.outros_arquivos + ' anexo(s)' : ''} · tamanho aproximado ${mb((d.tamanho_banco || 0) + (d.tamanho_arquivos || 0))}`;
+  } catch (e) { el.textContent = ''; }
+}
+window.carregarInfoBackup = carregarInfoBackup;
+
+async function fazerBackup(tipo) {
+  const completo = tipo !== 'banco';
+  try {
+    if (completo) _showLocalAlert('backup-alert', 'Gerando o backup completo... pode levar alguns segundos se houver muitas notas.');
+    const r = await fetch(API + (completo ? '/backup/completo' : '/backup'));
     if (!r.ok) throw new Error('Não foi possível gerar o backup');
     const blob = await r.blob();
-    let filename = 'pratic_backup.db';
+    let filename = completo ? 'pratic_backup_completo.zip' : 'pratic_backup.db';
     const disp = r.headers.get('content-disposition') || '';
     const match = disp.match(/filename="?([^";]+)"?/i);
     if (match) filename = match[1];
@@ -9082,11 +10567,15 @@ function handleRestoreDrop(event) {
 
 async function confirmarRestore(file) {
   if (!file) return;
-  if (!file.name.toLowerCase().endsWith('.db')) {
-    _showLocalAlert('backup-alert', 'Selecione um arquivo .db válido.', 'danger');
+  const nome = file.name.toLowerCase();
+  if (!nome.endsWith('.db') && !nome.endsWith('.zip')) {
+    _showLocalAlert('backup-alert', 'Selecione o backup completo (.zip) ou um banco (.db).', 'danger');
     return;
   }
-  if (!confirm('Restaurar este backup? Os dados atuais serão substituídos.')) return;
+  if (!confirm(nome.endsWith('.zip')
+      ? 'Restaurar este backup completo? O banco atual será substituído e os PDFs das notas do backup voltam para o sistema.'
+      : 'Restaurar este backup? Os dados atuais serão substituídos (os PDFs das notas não mudam).')) return;
+  _showLocalAlert('backup-alert', 'Restaurando... aguarde.');
   const form = new FormData();
   form.append('file', file);
   try {
@@ -9397,7 +10886,370 @@ function switchPermissoesTab(tab) {
   });
   if (tab === 'usuarios') loadUsuarios();
   if (tab === 'permissoes-usr') loadPermUsuarios();
-  if (tab === 'config') loadPermissoes();
+  if (tab === 'config') { loadPermissoes(); carregarVendedorDesde(); }
+}
+
+async function carregarVendedorDesde() {
+  const el = document.getElementById('cfg-vendedor-desde');
+  if (!el) return;
+  try {
+    const r = await api('/configuracoes/vendedor_mostrar_desde');
+    el.value = (r && r.valor) ? String(r.valor).slice(0, 10) : '';
+  } catch (e) { el.value = ''; }
+  const info = document.getElementById('cfg-vendedor-desde-info');
+  if (info) info.textContent = el.value ? 'Atual: a partir de ' + fmtDate(el.value) : 'Atual: todos os pedidos';
+  const pz = await _carregarPrazosParados();
+  const a = document.getElementById('cfg-prazo-amarelo'), v = document.getElementById('cfg-prazo-vermelho');
+  if (a) a.value = pz.amarelo;
+  if (v) v.value = pz.vermelho;
+  const cv = document.getElementById('cfg-cotacao-vencida'), ra = document.getElementById('cfg-retirada-alerta');
+  if (cv) cv.value = pz.cotacao_vencida || 3;
+  if (ra) ra.value = pz.retirada_alerta || 15;
+}
+
+// ===== Programação da Produção — etapa 1 =====
+// Enquanto não for liberada (Controle de Acesso), só o Gestor vê estes blocos.
+let _progStatusCache = null;
+async function _progStatus(forcar) {
+  if (_progStatusCache && !forcar) return _progStatusCache;
+  try { _progStatusCache = await api('/programacao/status'); } catch (e) { _progStatusCache = { campos_pedido: false, pode_ver: false }; }
+  return _progStatusCache;
+}
+const PROG_ARTE_LABEL = { nova: 'Arte nova', igual: 'Igual ao pedido', sem: 'Sem impressão' };
+const PROG_PAG_LABEL = { a_vista: 'À vista', entrada_restante: 'Entrada + restante na saída', a_prazo: 'A prazo', pago_total: 'Pago total', outro: 'Outro' };
+let _progDadosAtual = null;
+
+async function _carregarProgPedido(id) {
+  const box = document.getElementById('ped-det-prog');
+  if (!box) return;
+  const st = await _progStatus();
+  if (!st.campos_pedido) { box.innerHTML = ''; return; }
+  let d;
+  try { d = await api('/programacao/pedido/' + id); } catch (e) { box.innerHTML = ''; return; }
+  _progDadosAtual = d;
+  const i = d.info || {};
+  const esc = s => _escHtml(String(s == null ? '' : s));
+  const linha = (rot, val) => `<div><div style="font-size:11px;color:var(--muted)">${rot}</div><div style="font-weight:700">${val ? esc(val) : '<span style="color:var(--muted);font-weight:400">—</span>'}</div></div>`;
+  const arteModo = i.arte_modo ? (PROG_ARTE_LABEL[i.arte_modo] + (i.arte_modo === 'igual' && i.arte_ref ? ' ' + i.arte_ref : '')) : '';
+  const podeArte = d.pode_arte || d.pode_editar_info;
+  const arteHtml = _artesListaHtml(id, d.artes || [], podeArte);
+  let pagHtml = '';
+  if (d.pode_pagamento && d.pagamento && (d.pagamento.condicao || d.pagamento.valor_pago != null || d.pagamento.data || d.pagamento.observacao)) {
+    const p = d.pagamento;
+    const partes = [];
+    if (p.condicao) partes.push(PROG_PAG_LABEL[p.condicao] || p.condicao);
+    if (p.valor_pago != null) partes.push('pago ' + Number(p.valor_pago).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }));
+    if (p.data) partes.push('em ' + fmtDate(p.data));
+    pagHtml = `<div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;font-size:13px">
+      <b style="color:#3b82f6">💰 Pagamento:</b> ${partes.length ? esc(partes.join(' · ')) : '<span style="color:var(--muted)">não informado</span>'}
+      ${p.observacao ? `<div style="color:var(--muted);margin-top:2px">${esc(p.observacao)}</div>` : ''}</div>`;
+  }
+  box.innerHTML = `
+    <div style="margin-top:12px;background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:12px 14px">
+      <div class="flex items-center" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <div style="font-weight:700">🏭 Informações para a produção ${st.liberada ? '' : '<span class="pill" style="font-size:10px;margin-left:6px">em teste · só gestor</span>'}</div>
+        <div class="flex gap-2" style="flex-wrap:wrap">
+          ${d.pode_editar_info || d.pode_pagamento ? `<button class="btn btn-sm btn-secondary" data-cor="azul" onclick="abrirProgInfo(${id})">✏️ Editar / prioridade</button>` : ''}
+          <button class="btn btn-sm btn-secondary" data-cor="cinza" onclick="imprimirFichas([${id}])">🖨️ Ficha da produção</button>
+          ${podeArte ? `<label class="btn btn-sm btn-secondary" data-cor="roxo" style="cursor:pointer">🖼️ ${(d.artes || []).length ? 'Adicionar outra arte' : 'Anexar arte'}<input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" multiple style="display:none" onchange="enviarArteProg(${id}, this)"></label>` : ''}
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;font-size:13px">
+        ${i.cor_impressao ? linha('Cor da impressão', i.cor_impressao) : ''}${i.marca ? linha('Marca do copo', i.marca) : ''}${linha('Arte', arteModo)}
+      </div>
+      ${i.observacao ? `<div style="margin-top:8px;font-size:13px"><b>Observação:</b> ${esc(i.observacao)}</div>` : ''}
+      <div style="margin-top:10px"><div style="font-size:11px;color:var(--muted);margin-bottom:4px">Arte do verso da ficha${(d.artes || []).length > 1 ? ` · ${(d.artes || []).length} artes, saem juntas no verso` : ''}</div>${arteHtml}</div>
+      ${pagHtml}
+      ${_prioLinhaHtml(d)}
+    </div>`;
+}
+
+function _prioLinhaHtml(d) {
+  const pr = d.prioridade || {};
+  if (!pr.status) return '';
+  const rot = { aprovada: '<span class="pill" style="background:rgba(139,92,246,.18);color:#a78bfa">PRIORIDADE</span>', pedida: '<span class="pill pill-warn">Prioridade aguardando o gestor</span>', recusada: '<span class="pill pill-danger">Prioridade recusada</span>' }[pr.status] || '';
+  return `<div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;font-size:13px">${rot} ${_escHtml(pr.motivo || '')}${pr.status === 'recusada' && pr.obs_gestor ? ' — ' + _escHtml(pr.obs_gestor) : ''}</div>`;
+}
+
+async function abrirProgInfo(id, aposImportar) {
+  let d = _progDadosAtual;
+  if (!d || d.pedido_id !== id) { d = await api('/programacao/pedido/' + id); _progDadosAtual = d; }
+  const i = d.info || {};
+  document.getElementById('pi-pedido-id').value = id;
+  document.getElementById('modal-prog-info-title').textContent = (aposImportar ? 'Pedido ' + d.numero_pedido + ' importado — informações para a produção' : 'Pedido ' + d.numero_pedido + ' — informações');
+  document.getElementById('pi-cor').value = i.cor_impressao || '';
+  document.getElementById('pi-marca').value = i.marca || '';
+  document.getElementById('pi-arte-modo').value = i.arte_modo || '';
+  document.getElementById('pi-arte-ref').value = i.arte_ref || '';
+  document.getElementById('pi-arte-ref-wrap').style.display = i.arte_modo === 'igual' ? '' : 'none';
+  // Sem observação ainda: vem a observação do pedido importado (o vendedor só ajusta)
+  const _obsImp = String(d.obs_pedido || '').replace(/\s*Arquivo importado:.*$/is, '').trim();
+  document.getElementById('pi-obs').value = i.observacao || _obsImp;
+  document.getElementById('pi-obs-origem').style.display = (!i.observacao && _obsImp && d.pode_editar_info) ? '' : 'none';
+  ['pi-cor','pi-marca','pi-arte-modo','pi-arte-ref','pi-obs'].forEach(k => { document.getElementById(k).disabled = !d.pode_editar_info; });
+  // Arte direto no modal (na importação o vendedor anexa aqui mesmo)
+  let arteBox = document.getElementById('pi-arte-box');
+  if (!arteBox) {
+    arteBox = document.createElement('div'); arteBox.id = 'pi-arte-box'; arteBox.className = 'form-group';
+    document.getElementById('pi-obs').closest('.form-group').after(arteBox);
+  }
+  arteBox.innerHTML = d.pode_editar_info ? `<label>Arte (verso da ficha)</label>
+    <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+      <span style="font-size:13px;${(d.artes || []).length ? 'color:var(--success)' : 'color:var(--muted)'}">${(d.artes || []).length ? '✓ ' + (d.artes.length === 1 ? _escHtml(d.artes[0].nome || 'arte anexada') : d.artes.length + ' artes anexadas') : 'Nenhuma arte anexada'}</span>
+      <label class="btn btn-sm btn-secondary" data-cor="roxo" style="cursor:pointer">🖼️ ${(d.artes || []).length ? 'Adicionar outra' : 'Anexar'} arte (PDF ou foto)<input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp" multiple style="display:none" onchange="enviarArteProg(${id}, this, true)"></label>
+    </div>` : '';
+  const pb = document.getElementById('pi-pag-bloco');
+  pb.style.display = 'none';   // pagamento já vem nas observações do pedido importado
+  if (d.pode_pagamento) {
+    const p = d.pagamento || {};
+    document.getElementById('pi-pag-cond').value = p.condicao || '';
+    document.getElementById('pi-pag-valor').value = p.valor_pago != null ? p.valor_pago : '';
+    document.getElementById('pi-pag-data').value = p.data || '';
+    document.getElementById('pi-pag-obs').value = p.observacao || '';
+  }
+  // Prioridade
+  const st = await _progStatus();
+  const pr = d.prioridade || {};
+  const ckWrap = document.getElementById('pi-prio-ck-wrap'), ck = document.getElementById('pi-prio-ck');
+  const stEl = document.getElementById('pi-prio-status');
+  const prioBloco = document.getElementById('pi-prio-bloco');
+  prioBloco.style.display = d.pode_editar_info && ['aberto','em_producao'].includes(d.status) ? '' : 'none';
+  ck.checked = false; document.getElementById('pi-prio-motivo').value = '';
+  document.getElementById('pi-prio-motivo-wrap').style.display = 'none';
+  document.getElementById('pi-prio-ck-txt').textContent = st.gestor ? 'Dar prioridade a este pedido' : 'Pedir prioridade para este pedido';
+  document.getElementById('pi-prio-ajuda').textContent = st.gestor
+    ? 'Como gestor, a prioridade já fica aprovada e o pedido sobe para o topo da fila.'
+    : 'Vai para aprovação do gestor. Enquanto não for aprovado, o pedido segue na fila normal (pelo prazo).';
+  const tirar = `<button class="btn btn-sm btn-danger" style="margin-left:8px" onclick="removerPrioridadeProg(${id})">${st.gestor ? 'Tirar prioridade' : 'Cancelar pedido de prioridade'}</button>`;
+  if (pr.status === 'aprovada') { stEl.innerHTML = `<span class="pill" style="background:rgba(139,92,246,.18);color:#a78bfa">PRIORIDADE APROVADA</span> ${_escHtml(pr.motivo || '')}${st.gestor ? tirar : ''}`; ckWrap.style.display = 'none'; }
+  else if (pr.status === 'pedida') { stEl.innerHTML = `<span class="pill pill-warn">Aguardando o gestor</span> ${_escHtml(pr.motivo || '')}${tirar}`; ckWrap.style.display = st.gestor ? '' : 'none'; }
+  else if (pr.status === 'recusada') { stEl.innerHTML = `<span class="pill pill-danger">Recusada pelo gestor</span>${pr.obs_gestor ? ' — ' + _escHtml(pr.obs_gestor) : ''} <span style="color:var(--muted)">(pode pedir de novo)</span>`; ckWrap.style.display = ''; }
+  else { stEl.innerHTML = ''; ckWrap.style.display = ''; }
+  openModal('modal-prog-info');
+}
+
+async function salvarProgInfo() {
+  const id = parseInt(document.getElementById('pi-pedido-id').value, 10);
+  const d = _progDadosAtual || {};
+  try {
+    const querPrio = document.getElementById('pi-prio-ck').checked && document.getElementById('pi-prio-bloco').style.display !== 'none';
+    const motivo = document.getElementById('pi-prio-motivo').value.trim();
+    if (querPrio && motivo.length < 5) { showAlert('Escreva o motivo da prioridade', 'danger'); return; }
+    if (d.pode_editar_info) {
+      await api('/programacao/pedido/' + id + '/info', 'PUT', {
+        cor_impressao: document.getElementById('pi-cor').value,
+        marca: document.getElementById('pi-marca').value,
+        arte_modo: document.getElementById('pi-arte-modo').value,
+        arte_ref: document.getElementById('pi-arte-ref').value,
+        observacao: document.getElementById('pi-obs').value,
+      });
+    }
+    if (d.pode_pagamento && document.getElementById('pi-pag-bloco').style.display !== 'none') {
+      const v = document.getElementById('pi-pag-valor').value;
+      await api('/programacao/pedido/' + id + '/pagamento', 'PUT', {
+        condicao: document.getElementById('pi-pag-cond').value,
+        valor_pago: v === '' ? null : parseFloat(v),
+        data: document.getElementById('pi-pag-data').value,
+        observacao: document.getElementById('pi-pag-obs').value,
+      });
+    }
+    let msg = 'Informações salvas';
+    if (querPrio) { const r = await api('/programacao/pedido/' + id + '/prioridade', 'POST', { motivo }); msg += ' · ' + r.mensagem; }
+    closeModal('modal-prog-info');
+    showAlert(msg);
+    _progDadosAtual = null;
+    if (document.getElementById('ped-det-prog')) _carregarProgPedido(id);
+    if (document.getElementById('page-programacao') && document.getElementById('page-programacao').classList.contains('active')) loadProgramacao();
+    atualizarBadgeProgramacao();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+
+async function removerPrioridadeProg(id) {
+  if (!confirm('Tirar a prioridade deste pedido? Ele volta para a fila normal (pelo prazo).')) return;
+  try { const r = await api('/programacao/pedido/' + id + '/prioridade', 'DELETE'); showAlert(r.mensagem); }
+  catch (e) { showAlert(e.message, 'danger'); return; }
+  closeModal('modal-prog-info'); _progDadosAtual = null;
+  if (document.getElementById('ped-det-prog')) _carregarProgPedido(id);
+  if (document.getElementById('page-programacao') && document.getElementById('page-programacao').classList.contains('active')) loadProgramacao();
+  atualizarBadgeProgramacao();
+}
+
+async function enviarArteProg(id, input, noModal) {
+  const arquivos = Array.from(input.files || []);
+  if (!arquivos.length) return;
+  try {
+    let j = {};
+    for (const f of arquivos) {
+      const fd = new FormData(); fd.append('arquivo', f);
+      const r = await fetch(API + '/programacao/pedido/' + id + '/arte', { method: 'POST', body: fd, credentials: 'same-origin' });
+      j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((arquivos.length > 1 ? f.name + ': ' : '') + (j.detail || 'Erro ao enviar a arte'));
+    }
+    showAlert(j.mensagem || 'Arte anexada');
+  } catch (e) { showAlert(e.message, 'danger'); }
+  input.value = '';
+  _progDadosAtual = null;
+  if (noModal) { try { _progDadosAtual = await api('/programacao/pedido/' + id); } catch (e) {} const keep = {}; ['pi-cor','pi-marca','pi-arte-modo','pi-arte-ref','pi-obs','pi-pag-cond','pi-pag-valor','pi-pag-data','pi-pag-obs','pi-prio-motivo'].forEach(k => keep[k] = document.getElementById(k).value); const ckv = document.getElementById('pi-prio-ck').checked; await abrirProgInfo(id); Object.entries(keep).forEach(([k, v]) => document.getElementById(k).value = v); document.getElementById('pi-prio-ck').checked = ckv; document.getElementById('pi-prio-motivo-wrap').style.display = ckv ? '' : 'none'; document.getElementById('pi-arte-ref-wrap').style.display = document.getElementById('pi-arte-modo').value === 'igual' ? '' : 'none'; }
+  if (document.getElementById('ped-det-prog')) _carregarProgPedido(id);
+}
+
+async function removerArteProg(id, aid, nome) {
+  if (!confirm(aid ? `Remover a arte "${nome || ''}" deste pedido?` : 'Remover todas as artes deste pedido?')) return;
+  try {
+    const r = await api('/programacao/pedido/' + id + (aid ? '/artes/' + aid : '/arte'), 'DELETE');
+    showAlert((r && r.mensagem) || 'Arte removida');
+  } catch (e) { showAlert(e.message, 'danger'); }
+  _carregarProgPedido(id);
+}
+
+// Miniaturas das artes do pedido (cada página de PDF conta como uma arte no verso)
+function _artesListaHtml(id, artes, pode) {
+  if (!artes.length) return '<span style="color:var(--warn);font-size:13px">Sem arte anexada</span>';
+  return `<div class="flex gap-2" style="flex-wrap:wrap;align-items:flex-start">${artes.map(a => {
+    const nm = _escHtml(a.nome || 'arte');
+    const thumb = a.paginas ? `<img src="${API}/programacao/pedido/${id}/artes/${a.id}/pagina/1" alt="Arte ${nm}" style="height:90px;max-width:140px;object-fit:contain;border-radius:6px;border:1px solid var(--border);background:#fff">`
+      : '<div style="height:90px;width:90px;display:flex;align-items:center;justify-content:center;border:1px dashed var(--border);border-radius:6px;font-size:11px;color:var(--muted)">PDF</div>';
+    return `<div style="display:flex;flex-direction:column;gap:3px;align-items:center;max-width:150px">
+      <a href="${API}/programacao/pedido/${id}/artes/${a.id}" target="_blank" title="Abrir ${nm}">${thumb}</a>
+      <div style="font-size:11px;color:var(--muted);text-align:center;word-break:break-all">${nm}${a.paginas > 1 ? ` · ${a.paginas} pág.` : ''}</div>
+      ${pode ? `<button class="btn btn-sm btn-danger" style="padding:2px 8px;font-size:11px" onclick="removerArteProg(${id}, ${a.id}, '${nm.replace(/'/g, '')}')">Remover</button>` : ''}
+    </div>`;
+  }).join('')}</div>`;
+}
+
+async function carregarConfigProgramacao() {
+  const ck = document.getElementById('cfg-prog-liberada');
+  if (!ck) return;
+  const st = await _progStatus(true);
+  ck.checked = !!st.liberada;
+  document.getElementById('cfg-urgencia-dias').value = st.urgencia_dias != null ? st.urgencia_dias : 3;
+  document.getElementById('cfg-prioridade-limite').value = st.prioridade_limite || 3;
+  const b = document.getElementById('cfg-prog-badge');
+  if (b) { b.textContent = st.liberada ? 'Liberada' : 'Em teste · só gestor'; b.className = 'pill ' + (st.liberada ? 'pill-success' : 'pill-warn'); }
+}
+
+async function salvarConfigProgramacao() {
+  const lib = document.getElementById('cfg-prog-liberada').checked;
+  const ud = parseInt(document.getElementById('cfg-urgencia-dias').value, 10);
+  const pl = parseInt(document.getElementById('cfg-prioridade-limite').value, 10);
+  if (isNaN(ud) || ud < 0 || isNaN(pl) || pl < 1) { showAlert('Informe os dias de urgência (0 ou mais) e o máximo de prioridades (1 ou mais)', 'danger'); return; }
+  if (lib && !(_progStatusCache && _progStatusCache.liberada) &&
+      !confirm('Liberar a Programação da Produção para os setores?\n\nOs vendedores passam a ver os campos novos do pedido, e os perfis com a página "📋 Programação" marcada passam a ver a fila.')) return;
+  try {
+    await api('/configuracoes/programacao_liberada', 'PUT', { valor: lib ? '1' : '0' });
+    await api('/configuracoes/urgencia_dias', 'PUT', { valor: String(ud) });
+    await api('/configuracoes/prioridade_limite', 'PUT', { valor: String(pl) });
+    showAlert(lib ? 'Programação liberada para os setores' : 'Programação em teste (só o gestor)');
+    carregarConfigProgramacao();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+
+async function salvarPrazosAlerta() {
+  const cv = parseInt(document.getElementById('cfg-cotacao-vencida').value, 10);
+  const ra = parseInt(document.getElementById('cfg-retirada-alerta').value, 10);
+  if (isNaN(cv) || isNaN(ra) || cv < 1 || ra < 1) { showAlert('Informe os dias (números inteiros a partir de 1)', 'danger'); return; }
+  try {
+    await api('/configuracoes/cotacao_vencida_dias', 'PUT', { valor: String(cv) });
+    await api('/configuracoes/retirada_alerta_dias', 'PUT', { valor: String(ra) });
+    showAlert(`Alertas salvos: cotação vencida após ${cv} dia(s); retirada atrasada após ${ra} dia(s)`);
+    _carregarPrazosParados();
+  } catch (e) { showAlert('Erro: ' + e.message, 'danger'); }
+}
+window.salvarPrazosAlerta = salvarPrazosAlerta;
+
+async function salvarPrazosParados() {
+  const a = parseInt(document.getElementById('cfg-prazo-amarelo').value, 10);
+  const v = parseInt(document.getElementById('cfg-prazo-vermelho').value, 10);
+  if (isNaN(a) || isNaN(v) || a < 0 || v < 0) { showAlert('Informe os dias (números inteiros)', 'danger'); return; }
+  if (v < a) { showAlert('O vermelho precisa ser maior ou igual ao amarelo', 'danger'); return; }
+  try {
+    await api('/configuracoes/prazo_amarelo_dias', 'PUT', { valor: String(a) });
+    await api('/configuracoes/prazo_vermelho_dias', 'PUT', { valor: String(v) });
+    showAlert(`Prazos salvos: amarelo a partir de ${a} dia(s), vermelho a partir de ${v} dia(s)`);
+  } catch (e) { showAlert('Erro: ' + e.message, 'danger'); }
+}
+window.salvarPrazosParados = salvarPrazosParados;
+
+// ─── ACOMPANHAMENTO (Gestor) ──────────────────────────────────────────────────
+async function loadAcompanhamento() {
+  const el = document.getElementById('acomp-conteudo');
+  if (!el) return;
+  let d;
+  try { d = await api('/pedidos/acompanhamento'); } catch (e) { el.innerHTML = `<div class="alert alert-danger">${_escHtml(e.message)}</div>`; return; }
+  _prazosParados = d.prazos || _prazosParados;
+  const E = d.etapas || {};
+  const card = (titulo, e, cor, sub) => `<div class="card" style="border-top:3px solid ${cor}">
+      <div class="card-label">${titulo}</div>
+      <div class="card-value" style="color:${cor}">${e.qtd}</div>
+      <div style="font-size:12px;color:var(--muted)">${sub} · ${fmtBRL(e.valor)}</div>
+      <div style="font-size:12px;margin-top:4px">${e.qtd ? `mais antigo: <strong>${e.mais_antigo_dias} dia(s)</strong>` : '—'}${e.atrasados ? ` · <span style="color:var(--danger);font-weight:700">${e.atrasados} no vermelho</span>` : ''}</div>
+    </div>`;
+  const nomeEtapa = { aguardando_separacao: '📦 Separação / embalagem', produzido: '⏳ Aguardando vendedor', aguardando_nf: '🧾 Aguardando NF', aguardando_retirada: '🙋 Aguardando retirada' };
+  const parados = (d.parados || []).map(p => `<tr>
+      <td><strong>${_escHtml(p.numero_pedido)}</strong></td>
+      <td>${_escHtml(p.cliente_nome)}</td>
+      <td>${nomeEtapa[p.status] || p.status}</td>
+      <td>${_escHtml(p.responsavel)}${p.status === 'produzido' ? ' · ' + _escHtml(p.vendedor_nome || p.vendedor || 'sem vendedor') : ''}${p.status === 'aguardando_nf' && p.transportadora ? ' · ' + _escHtml(p.transportadora) : ''}</td>
+      <td>${fmtBRL(p.valor_total)}</td>
+      <td>${_seloDiasEtapa(p.dias_na_etapa)}</td>
+    </tr>`).join('');
+  const maxT = Math.max(1, ...(d.vendedores || []).map(v => v.tempo_medio_dias || 0));
+  const vend = (d.vendedores || []).map(v => {
+    const t = v.tempo_medio_dias;
+    const cor = t == null ? 'var(--muted)' : (t >= _prazosParados.vermelho ? 'var(--danger)' : (t >= _prazosParados.amarelo ? 'var(--accent)' : 'var(--success)'));
+    return `<div style="display:flex;flex-direction:column;gap:4px">
+      <div style="display:flex;justify-content:space-between;font-size:13px;gap:8px"><span>${_escHtml(v.vendedor_nome || '—')}</span><strong style="color:${cor}">${t == null ? 'sem dados' : String(t).replace('.', ',') + ' dia(s)'}</strong></div>
+      <div style="height:8px;background:var(--surface2);border-radius:4px"><div style="height:8px;width:${t == null ? 0 : Math.max(4, Math.round(t / maxT * 100))}%;background:${cor};border-radius:4px"></div></div>
+      <div style="font-size:11px;color:var(--muted)">${v.liberados_30d} liberado(s) em 30 dias · ${v.aguardando_agora} aguardando agora</div>
+    </div>`;
+  }).join('');
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      <div style="font-size:13px;color:var(--muted)">Pedidos produzidos que ainda não saíram${d.mostrar_desde ? ' · lançados a partir de ' + fmtDate(d.mostrar_desde) : ''} · cores: amarelo a partir de ${_prazosParados.amarelo} dia(s), vermelho a partir de ${_prazosParados.vermelho}</div>
+      <button class="btn btn-sm btn-secondary" onclick="loadAcompanhamento()">↻ Atualizar</button>
+    </div>
+    <div class="cards-grid" style="margin-bottom:18px">
+      ${card('📦 Separação / embalagem', E.aguardando_separacao || {qtd:0,valor:0}, 'var(--warn)', 'com o Estoque')}
+      ${card('⏳ Aguardando vendedor', E.produzido || {qtd:0,valor:0}, 'var(--danger)', 'com o vendedor')}
+      ${card('🧾 Aguardando NF', E.aguardando_nf || {qtd:0,valor:0}, 'var(--accent)', 'com a Expedição')}
+      ${card('🙋 Aguardando retirada', E.aguardando_retirada || {qtd:0,valor:0}, 'var(--accent2)', 'com o cliente')}
+      <div class="card" style="border:1px solid var(--accent)"><div class="card-label">Pronto e não faturado</div><div class="card-value accent" style="font-size:22px">${fmtBRL(d.valor_nao_faturado)}</div><div style="font-size:12px;color:var(--muted)">soma das etapas</div></div>
+    </div>
+    ${d.sem_vendedor ? `<div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);border-radius:10px;padding:10px 14px;margin-bottom:16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"><strong style="color:var(--warn)">🧾 ${d.sem_vendedor} pedido(s) sem vendedor vinculado</strong><span style="font-size:12px;color:var(--muted)">não aparecem para nenhum vendedor</span><button class="btn btn-sm btn-secondary" style="margin-left:auto" onclick="abrirModalSemVendedor()">Resolver →</button></div>` : ''}
+    <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start">
+      <div class="table-wrap" style="flex:2 1 560px;min-width:0">
+        <div class="table-head"><span class="table-head-title">Parados há mais tempo</span></div>
+        <table>
+          <thead><tr><th>Pedido</th><th>Cliente</th><th>Etapa</th><th>Com quem</th><th>Valor</th><th>Parado</th></tr></thead>
+          <tbody>${parados || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:24px">✅ Nenhum pedido parado</td></tr>'}</tbody>
+        </table>
+      </div>
+      <div class="card" style="flex:1 1 300px;min-width:0;display:flex;flex-direction:column;gap:14px">
+        <div style="font-family:var(--font-head);font-weight:700">Tempo médio do vendedor</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:-8px">Do pedido ficar produzido até ele informar frete ou retirada · últimos 30 dias</div>
+        ${vend || '<div style="font-size:13px;color:var(--muted)">Ainda sem dados — aparece conforme os vendedores liberam pedidos.</div>'}
+        <div style="border-top:1px solid var(--border);padding-top:10px;font-size:13px">🚚 Expedição (liberado → NF): <strong>${d.expedicao_tempo_medio_dias == null ? 'sem dados' : String(d.expedicao_tempo_medio_dias).replace('.', ',') + ' dia(s)'}</strong> <span style="color:var(--muted);font-size:11px">· ${d.expedicao_concluidos_30d} concluído(s) em 30 dias</span></div>
+      </div>
+    </div>`;
+}
+window.loadAcompanhamento = loadAcompanhamento;
+
+async function salvarVendedorDesde() {
+  const el = document.getElementById('cfg-vendedor-desde');
+  if (!el) return;
+  try {
+    await api('/configuracoes/vendedor_mostrar_desde', 'PUT', { valor: el.value || '' });
+    showAlert(el.value ? 'O vendedor passa a ver pedidos a partir de ' + fmtDate(el.value) : 'O vendedor passa a ver todos os pedidos');
+    carregarVendedorDesde();
+  } catch (e) { showAlert('Erro: ' + e.message, 'danger'); }
+}
+window.carregarVendedorDesde = carregarVendedorDesde;
+window.salvarVendedorDesde = salvarVendedorDesde;
+
+let _usuariosCache = [];
+
+function _escHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
 
 async function loadUsuarios() {
@@ -9417,14 +11269,16 @@ async function loadUsuarios() {
       gestor: '🖥️ Gestor',
       producao: '🏭 Produção',
       comercial: '🏢 Comercial',
-      estoque: '📦 Estoque'
+      estoque: '📦 Estoque',
+      expedicao: '🚚 Expedição'
     };
+    _usuariosCache = users;
     
     tbody.innerHTML = users.map(u => `
       <tr>
-        <td><strong>${u.nome}</strong></td>
+        <td><strong>${u.nome}</strong>${u.vendedor_nomes ? `<div style="font-size:11px;color:var(--muted);margin-top:2px" title="Nomes reconhecidos na importação de pedidos">🧾 ${_escHtml(u.vendedor_nomes)}</div>` : ''}</td>
         <td><code>${u.username}</code></td>
-        <td>${roleLabels[u.role] || u.role}</td>
+        <td>${roleLabels[u.role] || u.role}${u.tambem_vendedor && u.role !== 'comercial' ? '<div style="font-size:11px;color:#7cc4ff;margin-top:2px">🧾 também vende</div>' : ''}</td>
         <td>
           <span class="pill ${u.ativo ? 'pill-success' : 'pill-danger'}">
             ${u.ativo ? 'Ativo' : 'Inativo'}
@@ -9452,6 +11306,10 @@ function openModalUsuario() {
   document.getElementById('user-password-container').style.display = '';
   document.getElementById('user-ativo-container').style.display = 'none';
   document.getElementById('user-ativo').value = '1';
+  const vnNovo = document.getElementById('user-vendedor-nomes');
+  if (vnNovo) vnNovo.value = '';
+  const tvNovo = document.getElementById('user-tambem-vendedor');
+  if (tvNovo) tvNovo.checked = false;
   
   document.getElementById('modal-user-title').textContent = 'Novo Usuário';
   openModal('modal-usuario');
@@ -9467,6 +11325,16 @@ function editarUsuario(id, username, nome, role, ativo) {
   document.getElementById('user-password-container').style.display = 'none';
   document.getElementById('user-ativo-container').style.display = '';
   document.getElementById('user-ativo').value = ativo;
+  const vnEd = document.getElementById('user-vendedor-nomes');
+  if (vnEd) {
+    const u = (_usuariosCache || []).find(x => x.id == id);
+    vnEd.value = u && u.vendedor_nomes ? u.vendedor_nomes.split(';').map(x => x.trim()).filter(Boolean).join('\n') : '';
+  }
+  const tvEd = document.getElementById('user-tambem-vendedor');
+  if (tvEd) {
+    const u2 = (_usuariosCache || []).find(x => x.id == id);
+    tvEd.checked = !!(u2 && u2.tambem_vendedor);
+  }
   
   document.getElementById('modal-user-title').textContent = 'Editar Usuário';
   openModal('modal-usuario');
@@ -9479,6 +11347,10 @@ async function salvarUsuario() {
   const role = document.getElementById('user-role').value;
   const password = document.getElementById('user-password').value;
   const ativo = +document.getElementById('user-ativo').value;
+  const vnEl = document.getElementById('user-vendedor-nomes');
+  const vendedor_nomes = vnEl ? vnEl.value.split(/[\n;]+/).map(x => x.trim()).filter(Boolean).join('; ') : undefined;
+  const tvEl = document.getElementById('user-tambem-vendedor');
+  const tambem_vendedor = tvEl ? tvEl.checked : undefined;
   
   if (!nome || !username) {
     showAlert('Preencha o nome e o usuário.', 'danger');
@@ -9487,15 +11359,15 @@ async function salvarUsuario() {
   
   try {
     if (id) {
-      await api('/auth/usuarios/' + id, 'PUT', { role, nome, ativo });
-      showAlert('Usuário atualizado com sucesso!');
+      const r = await api('/auth/usuarios/' + id, 'PUT', { role, nome, ativo, vendedor_nomes, tambem_vendedor });
+      showAlert('Usuário atualizado com sucesso!' + (r && r.pedidos_vinculados ? ` ${r.pedidos_vinculados} pedido(s) vinculado(s) a este vendedor.` : ''));
     } else {
       if (!password || password.length < 3) {
         showAlert('A senha inicial deve conter pelo menos 3 caracteres.', 'danger');
         return;
       }
-      await api('/auth/usuarios', 'POST', { username, password, role, nome });
-      showAlert('Usuário cadastrado com sucesso!');
+      const r = await api('/auth/usuarios', 'POST', { username, password, role, nome, vendedor_nomes: vendedor_nomes || '', tambem_vendedor: !!tambem_vendedor });
+      showAlert('Usuário cadastrado com sucesso!' + (r && r.pedidos_vinculados ? ` ${r.pedidos_vinculados} pedido(s) vinculado(s) a este vendedor.` : ''));
     }
     closeModal('modal-usuario');
     loadUsuarios();
@@ -9910,10 +11782,15 @@ function _parseNomeProdutoCompras(nome, marca) {
   // sem separador próprio, ex: "TAMPA BOLHA C/FURO 330ML"). Se não achar unidade,
   // cai pra uma sequência de números separados por barra (ex: "350/400/500/700").
   let tamanho = '—';
-  let m = work.match(/\d+(?:\s*\/\s*\d+)*\s*(ML|MM)\b/);
+  // aceita também o plural/variações: "110 MLS", "110MLS", "110 ML."
+  let m = work.match(/\d+(?:\s*\/\s*\d+)*\s*(ML|MM)S?\b/);
+  let mL = work.match(/\b\d+(?:[.,]\d+)?\s*(LITROS?|LTS?|L)\b/);   // garrafas: "1 LITRO", "1,5L"
   if (m) {
-    tamanho = m[0].replace(/\s+/g, '');
+    tamanho = m[0].replace(/\s+/g, '').replace(/(ML|MM)S$/, '$1');
     work = work.slice(0, m.index) + ' ' + work.slice(m.index + m[0].length);
+  } else if (mL) {
+    tamanho = mL[0].replace(/\s*(LITROS?|LTS?|L)$/, 'L').replace(/\s+/g, '');
+    work = work.slice(0, mL.index) + ' ' + work.slice(mL.index + mL[0].length);
   } else {
     m = work.match(/\d+(?:\s*\/\s*\d+){1,}/);
     if (m) {
@@ -9934,7 +11811,9 @@ function _parseNomeProdutoCompras(nome, marca) {
   // 3. marca — remove como palavra inteira (aceita plural com S no final, ex:
   // "CRISTALCOPOS" no nome vs "CRISTALCOPO" cadastrado como marca)
   if (marcaU) {
-    work = work.replace(new RegExp('\\b' + marcaU + 'S?\\b', 'g'), ' ');
+    // tolera a marca escrita com espaço/ponto entre as letras (ex.: "F N S" ou "F.N.S." para FNS)
+    const letras = marcaU.replace(/[\s.]+/g, '').split('').map(c => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    work = work.replace(new RegExp('\\b' + letras.join('[\\s.]*') + 'S?\\b', 'g'), ' ');
   }
 
   // 4. o que sobrar: limpa separadores e descarta código numérico solto (ex: "451")
@@ -9943,6 +11822,7 @@ function _parseNomeProdutoCompras(nome, marca) {
     .map(s => s.trim())
     .filter(s => s && !/^\d+$/.test(s))
     .join(' ')
+    .replace(/\b(DE|DA|DO)\b/g, ' ')   // "COPO DE PAPEL" e "COPO PAPEL" ficam no mesmo grupo
     .replace(/\s+/g, ' ')
     .trim() || 'OUTROS';
 
@@ -10048,7 +11928,7 @@ function renderListaAvulsa() {
       ${itens.map(p => {
         const id = 'lcavqtd' + (lcAvulsaSeq++);
         return `
-        <div class="lc-row" style="padding:5px 0;max-width:360px">
+        <div class="lc-row" style="padding:5px 0;max-width:460px">
           <label style="display:flex;align-items:center;gap:10px;font-size:15px;cursor:pointer">
             <input type="checkbox" class="lc-avulsa-chk" data-marca="${m}" data-produto="${(p.nome || '').replace(/"/g, '&quot;')}" data-unidade="${p.unidade || ''}" onchange="toggleQtdLC(this, '${id}')" style="margin:0;flex-shrink:0;width:20px;height:20px;cursor:pointer">
             <span style="flex:1">${p.nome}</span>
@@ -10136,10 +12016,10 @@ function _classificarItemCompras(r) {
   return { urgente: false, situacao: 'ok', semPedido: false };
 }
 
-// Só essas 4 categorias entram na Lista de Compras — o restante do catálogo
+// Só essas categorias entram na Lista de Compras — o restante do catálogo
 // (EPI, insumos de escritório, squeeze, chaveiros etc.) fica de fora, mesmo
 // que também seja "revenda". Nomes batendo exatamente com o cadastro.
-const CATEGORIAS_LISTA_COMPRAS = ['COPOS DESCARTÁVEL', 'COPOS DE PAPEL', 'COPOS DE ISOPOR', 'TAMPAS DESCARTÁVEL'];
+const CATEGORIAS_LISTA_COMPRAS = ['COPOS DESCARTÁVEL', 'COPOS DE PAPEL', 'COPOS DE ISOPOR', 'TAMPAS DESCARTÁVEL', 'GARRAFAS PLASTICAS'];
 
 // Marcas que sempre aparecem na tela, mesmo sem nenhum item crítico/atenção —
 // são os fornecedores principais, que fazem sentido revisar toda vez mesmo
@@ -10172,7 +12052,11 @@ function _montarGruposPorMarca(classificados) {
     });
 
     const ordemFuro = { '': 0, 'Com Furo': 1, 'Sem Furo': 2 };
-    const numeroInicial = s => { const m = String(s).match(/\d+/); return m ? parseInt(m[0], 10) : 999999; };
+    const numeroInicial = s => {
+      const l = String(s).match(/^(\d+(?:[.,]\d+)?)L$/);
+      if (l) return parseFloat(l[1].replace(',', '.')) * 1000;
+      const m = String(s).match(/\d+/); return m ? parseInt(m[0], 10) : 999999;
+    };
 
     const subtipos = Object.keys(porSubtipo).sort().map(subtipo => ({
       subtipo,
@@ -10240,11 +12124,11 @@ function _cardMarcaLC(g, ocultoPadrao) {
               const id = 'lcqtd' + (lcSeq++);
               const produtoLabel = st.subtipo + (f.furo ? ' — ' + f.furo : '');
               return `
-              <div class="lc-row" style="padding:5px 0;max-width:360px">
+              <div class="lc-row" style="padding:5px 0;max-width:460px">
                 <label style="display:flex;align-items:center;gap:10px;font-size:17px;cursor:pointer">
                   <input type="checkbox" class="lc-chk" data-marca="${g.marca}" data-produto="${produtoLabel}" data-tamanho="${t.tamanho}" data-unidade="${t.unidade || ''}" onchange="toggleQtdLC(this, '${id}')" style="margin:0;flex-shrink:0;width:20px;height:20px;cursor:pointer">
                   <span style="flex:1">${t.tamanho}</span>
-                  <span style="display:flex;align-items:baseline;gap:6px">
+                  <span style="display:flex;align-items:baseline;gap:6px;white-space:nowrap">
                     <span style="color:${!t.urgente ? 'var(--text)' : (t.situacao === 'critico' ? 'var(--danger)' : 'var(--warn)')};font-weight:${t.urgente ? 600 : 400}">Saldo: ${fmtNum(t.saldo)} ${t.unidade || ''}</span>
                     ${t.semPedido ? '<span style="font-size:12px;color:var(--muted);font-weight:400">(sem pedido)</span>' : ''}
                   </span>
@@ -10260,11 +12144,39 @@ function _cardMarcaLC(g, ocultoPadrao) {
     </div>`;
 }
 
+// Filtro "Mostrar": '' padrão (marcas com pendência + principais), 'sem' saldo zero ou
+// negativo, 'critico', 'urgente' (crítico + atenção) ou 'todos' (catálogo inteiro)
+let lcFiltroSit = '';
+function _lcPassaFiltro(r) {
+  const f = lcFiltroSit;
+  if (!f || f === 'todos') return true;
+  const cl = _classificarItemCompras(r);
+  if (f === 'sem') return (Number(r.saldo_atual) || 0) <= 0;
+  if (f === 'critico') return cl.situacao === 'critico';
+  if (f === 'urgente') return cl.urgente;
+  return true;
+}
+function _lcGruposFiltrados() {
+  return lcFiltroSit ? _agruparListaComprasCompleto(lcDados.filter(_lcPassaFiltro)) : _agruparListaCompras(lcDados);
+}
+
 function renderListaCompras() {
   const el = document.getElementById('lc-content');
   if (!el) return;
-  const marcas = _agruparListaCompras(lcDados);
   const todas = _agruparListaComprasCompleto(lcDados);
+  if (lcFiltroSit) {
+    // com filtro de situação: mostra todas as marcas que têm produto nessa situação
+    const grupos = _lcGruposFiltrados();
+    lcSeq = 0;
+    const rot = { sem: 'sem estoque', critico: 'crítico', urgente: 'crítico ou em atenção', todos: '' }[lcFiltroSit] || '';
+    el.innerHTML = grupos.length ? grupos.map(g => _cardMarcaLC(g, false)).join('')
+      : `<p style="color:var(--muted);text-align:center;padding:30px 0;grid-column:1/-1">Nenhum produto ${rot} nessas categorias. 🎉</p>`;
+    const marcaSel = (document.getElementById('lc-marca-filtro-btn-text') || {}).textContent || '';
+    if (marcaSel && marcaSel !== 'Todas as marcas') filtrarListaCompras(marcaSel);
+    _lcPreencherMarcas(todas);
+    return;
+  }
+  const marcas = _agruparListaCompras(lcDados);
   const nomesQualificados = new Set(marcas.map(g => g.marca));
   const extras = todas.filter(g => !nomesQualificados.has(g.marca));
 
@@ -10279,6 +12191,10 @@ function renderListaCompras() {
   el.innerHTML = marcas.map(g => _cardMarcaLC(g, false)).join('')
     + extras.map(g => _cardMarcaLC(g, true)).join('');
 
+  _lcPreencherMarcas(todas);
+}
+
+function _lcPreencherMarcas(todas) {
   // preenche o dropdown de marcas com as marcas de verdade que existem nessas
   // categorias, pra quem for usar não precisar adivinhar nome nenhum
   const opcoesEl = document.getElementById('lc-marca-filtro-options');
@@ -10377,7 +12293,7 @@ function gerarPedidoCompra() {
 
 
 function imprimirListaCompras() {
-  const marcas = _agruparListaCompras(lcDados);
+  const marcas = _lcGruposFiltrados();   // imprime o que o filtro "Mostrar" está exibindo
   if (!marcas.length) { showAlert('Nenhum produto cadastrado nessas categorias.'); return; }
 
   const corpo = marcas.map(g => {
@@ -10393,7 +12309,7 @@ function imprimirListaCompras() {
             ${f.tamanhos.map(t => `
               <div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:3px 0;font-size:14px;max-width:380px">
                 <span>${t.tamanho}</span>
-                <span style="display:flex;align-items:baseline;gap:6px">
+                <span style="display:flex;align-items:baseline;gap:6px;white-space:nowrap">
                   <span style="color:${!t.urgente ? '#111' : (t.situacao === 'critico' ? '#b91c1c' : '#92400e')};font-weight:${t.urgente ? 600 : 400}">Saldo: ${fmtNum(t.saldo)} ${t.unidade || ''}</span>
                   ${t.semPedido ? '<span style="font-size:10px;color:#777;font-weight:400">(sem pedido)</span>' : ''}
                 </span>
@@ -11495,12 +13411,16 @@ const MODULOS_CONFIG = {
   backup:         { label:'💾 Backup',            acoes:['backup','restaurar','limpar'] },
   permissoes:     { label:'🔐 Controle de Acesso',acoes:['ver','editar'] },
   empresa:        { label:'🏢 Dados da Empresa',  acoes:['ver','editar'] },
+  expedicao:      { label:'🚚 Expedição',          acoes:['ver','despachar','desfazer'] },
+  pedidos_sac:    { label:'📥 Pedidos SAC',        acoes:['ver','buscar','decidir'] },
 };
 
 const ACAO_LABEL = {
   ver:'Ver', criar:'Criar', editar:'Editar', deletar:'Deletar',
   importar:'Importar', movimentar:'Movimentar', exportar:'Exportar',
-  backup:'Backup', restaurar:'Restaurar', limpar:'Limpar'
+  backup:'Backup', restaurar:'Restaurar', limpar:'Limpar',
+  despachar:'Despachar', desfazer:'Desfazer',
+  buscar:'Buscar no SAC', decidir:'Decidir'
 };
 
 let permUsuarioAtual = {};
@@ -11542,7 +13462,7 @@ function renderPermUsuarioGrid(perms) {
   if (!el) return;
 
   // Todas as ações possíveis para montar colunas fixas
-  const todasAcoes = ['ver','criar','editar','deletar','importar','movimentar','exportar','backup','restaurar','limpar'];
+  const todasAcoes = ['ver','criar','editar','deletar','importar','movimentar','exportar','backup','restaurar','limpar','despachar','desfazer','buscar','decidir'];
 
   // Cabeçalho
   let html = `
@@ -11683,7 +13603,90 @@ function aplicarPermissoesUI() {
     const modulo = el.getAttribute('data-perm-movimentar');
     if (!temPermissao(modulo, 'movimentar')) el.style.display = 'none';
   });
+  document.querySelectorAll('[data-perm-despachar]').forEach(el => {
+    const modulo = el.getAttribute('data-perm-despachar');
+    if (!temPermissao(modulo, 'despachar')) el.style.display = 'none';
+  });
+  document.querySelectorAll('[data-perm-desfazer]').forEach(el => {
+    const modulo = el.getAttribute('data-perm-desfazer');
+    if (!temPermissao(modulo, 'desfazer')) el.style.display = 'none';
+  });
 }
+
+// ─── PEDIDOS SEM VENDEDOR VINCULADO (Gestor) ──────────────────────────────────
+// O nome do vendedor que vem no PDF é ligado ao usuário pelo nome dele ou pelos
+// "nomes na importação" do cadastro. Quando não bate, o pedido aparece aqui.
+
+let _semVendedorLista = [];
+let _vendedoresLista = [];
+
+async function carregarAvisoSemVendedor() {
+  const el = document.getElementById('ped-sem-vendedor-banner');
+  if (!el) return;
+  if (!window.usuarioLogado || window.usuarioLogado.role !== 'gestor') { el.innerHTML = ''; return; }
+  try {
+    _semVendedorLista = await api('/pedidos/sem-vendedor');
+  } catch (e) { el.innerHTML = ''; return; }
+  const n = _semVendedorLista.length;
+  if (!n) { el.innerHTML = ''; return; }
+  el.innerHTML = `<div style="background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);border-radius:10px;padding:12px 16px;margin-bottom:16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+    <span style="font-size:20px">🧾</span>
+    <div style="flex:1;min-width:220px"><strong style="color:var(--warn)">${n} pedido(s) sem vendedor vinculado</strong>
+      <div style="font-size:12px;color:var(--muted)">O nome do vendedor do pedido não corresponde a nenhum usuário. Atribua para o pedido aparecer para o vendedor certo.</div></div>
+    <button class="btn btn-sm btn-secondary" onclick="abrirModalSemVendedor()">Resolver →</button>
+  </div>`;
+}
+
+async function abrirModalSemVendedor() {
+  try {
+    const r = await Promise.all([api('/pedidos/sem-vendedor'), api('/auth/vendedores')]);
+    _semVendedorLista = r[0] || [];
+    _vendedoresLista = r[1] || [];
+  } catch (e) { showAlert('Erro ao carregar: ' + e.message, 'danger'); return; }
+  renderModalSemVendedor();
+  openModal('modal-sem-vendedor');
+}
+
+function renderModalSemVendedor() {
+  const tbody = document.getElementById('sem-vendedor-tbody');
+  if (!tbody) return;
+  if (!_semVendedorLista.length) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px">✅ Todos os pedidos em andamento têm vendedor vinculado</td></tr>';
+    return;
+  }
+  const opts = '<option value="">Escolher vendedor...</option>' + _vendedoresLista.map(v =>
+    `<option value="${v.id}">${_escHtml(v.nome)}${v.role !== 'comercial' ? ' (' + _escHtml(v.role) + ')' : ''}</option>`).join('');
+  tbody.innerHTML = _semVendedorLista.map(p => `
+    <tr>
+      <td><strong>${_escHtml(p.numero_pedido)}</strong></td>
+      <td>${_escHtml(p.cliente_nome || '—')}</td>
+      <td>${p.vendedor ? `<span style="color:var(--warn)">“${_escHtml(p.vendedor)}”</span>` : '<span style="color:var(--muted)">— sem nome no pedido —</span>'}</td>
+      <td><select id="semvend-sel-${p.id}" style="min-width:180px">${opts}</select></td>
+      <td style="white-space:nowrap">
+        ${p.vendedor ? `<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;margin-right:8px" title="Nas próximas importações, esse nome já cai direto para o vendedor escolhido"><input type="checkbox" id="semvend-lembrar-${p.id}" checked> lembrar nome</label>` : ''}
+        <button class="btn btn-sm btn-primary" onclick="atribuirVendedorPedido(${p.id})">Atribuir</button>
+      </td>
+    </tr>`).join('');
+}
+
+async function atribuirVendedorPedido(pedidoId) {
+  const sel = document.getElementById('semvend-sel-' + pedidoId);
+  const usuarioId = sel ? sel.value : '';
+  if (!usuarioId) { showAlert('Escolha o vendedor', 'danger'); return; }
+  const lembrarEl = document.getElementById('semvend-lembrar-' + pedidoId);
+  const lembrar_nome = lembrarEl ? lembrarEl.checked : false;
+  try {
+    const r = await api('/pedidos/' + pedidoId + '/vendedor', 'PUT', { usuario_id: +usuarioId, lembrar_nome });
+    showAlert(r.mensagem + (r.outros_vinculados ? ` (+${r.outros_vinculados} outro(s) pedido(s) com o mesmo nome)` : ''));
+    _semVendedorLista = await api('/pedidos/sem-vendedor');
+    renderModalSemVendedor();
+    carregarAvisoSemVendedor();
+  } catch (e) { showAlert('Erro: ' + e.message, 'danger'); }
+}
+
+window.carregarAvisoSemVendedor = carregarAvisoSemVendedor;
+window.abrirModalSemVendedor = abrirModalSemVendedor;
+window.atribuirVendedorPedido = atribuirVendedorPedido;
 /* ===================== PDV (Bloco 2b) ===================== */
 let pdvCats=[], pdvProds=[], pdvClientes=[], pdvNivel=null, pdvCarrinho=[], pdvParcelas=[], pdvClienteId=null, pdvQaSel=-1, pdvCliSel=-1, pdvGerenciar=false;
 function pdvFmt(v){ return 'R$ ' + (Number(v)||0).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2}); }
@@ -11872,6 +13875,8 @@ window.pdvToggleOcultarProd=pdvToggleOcultarProd; window.pdvFecharCliForm=pdvFec
 async function imprimirPedido(id) {
   try {
     const p = await api('/pedidos/' + id);
+    // Pedido importado: abre o arquivo ORIGINAL (cópia perfeita do sistema de vendas)
+    if (p.arquivo_original) { window.open(API + '/pedidos/' + id + '/arquivo-original', '_blank'); return; }
     let emp = window.empresaDados;
     if (!emp) {
       try {
@@ -12252,3 +14257,428 @@ async function gerarRelatorioCategoriaEstoque() {
 }
 
 window.gerarListaComprasEstoque = gerarListaComprasEstoque;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PROGRAMAÇÃO DA PRODUÇÃO — fila do dia, prioridades, pulos e ficha impressa
+// ═══════════════════════════════════════════════════════════════════════════
+const PROG_SELO_ESTILO = {
+  prioridade: 'background:rgba(139,92,246,.18);color:#a78bfa',
+  atrasado:   'background:rgba(239,68,68,.15);color:#f87171',
+  urgente:    'background:rgba(249,115,22,.16);color:#fb923c',
+  no_prazo:   'background:rgba(16,185,129,.15);color:#34d399',
+};
+let _progFila = null;
+
+async function atualizarBadgeProgramacao() {
+  const b = document.getElementById('nav-prog-badge');
+  if (!b) return;
+  try {
+    const r = await api('/programacao/pendencias');
+    const n = r.prioridades_pendentes || 0;
+    b.textContent = n; b.style.display = n > 0 ? '' : 'none';
+  } catch (e) { b.style.display = 'none'; }
+}
+
+function _progDiasTxt(d) {
+  if (d == null) return { txt: 'sem prazo', cor: 'var(--muted)' };
+  if (d < 0) return { txt: `atrasado ${-d} dia${d === -1 ? '' : 's'}`, cor: '#f87171' };
+  if (d === 0) return { txt: 'vence hoje', cor: '#fb923c' };
+  return { txt: `faltam ${d} dia${d === 1 ? '' : 's'}`, cor: d <= ((_progFila && _progFila.urgencia_dias) || 3) ? '#fb923c' : 'var(--muted)' };
+}
+
+async function loadProgramacao() {
+  const inp = document.getElementById('prog-data');
+  const tb = document.getElementById('prog-tbody');
+  if (!tb) return;
+  let f;
+  try { f = await api('/programacao/fila' + (inp && inp.value ? '?data=' + inp.value : '')); }
+  catch (e) { tb.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--danger);padding:24px">${_escHtml(e.message)}</td></tr>`; return; }
+  _progFila = f;
+  if (inp && !inp.value) inp.value = f.data;
+  document.getElementById('prog-teste-badge').style.display = f.liberada ? 'none' : '';
+  document.getElementById('prog-urg-dias').textContent = f.urgencia_dias;
+  document.getElementById('prog-btn-regra').style.display = f.ordem_manual ? '' : 'none';
+  const c = f.contadores;
+  const card = (k, n, sub) => `<div class="card" style="padding:14px 16px"><span class="pill" style="${PROG_SELO_ESTILO[k]};font-weight:800">${{prioridade:'PRIORIDADE',atrasado:'ATRASADO',urgente:'URGENTE',no_prazo:'NO PRAZO'}[k]}</span>
+    <div style="font-family:var(--font-head);font-size:26px;font-weight:800;margin-top:6px">${n}${sub ? ` <span style="font-size:13px;font-weight:500;color:var(--muted)">${sub}</span>` : ''}</div></div>`;
+  document.getElementById('prog-contadores').innerHTML =
+    card('prioridade', f.prioridades_ativas, `de ${f.prioridade_limite} permitidas`) + card('atrasado', c.atrasado) +
+    card('urgente', c.urgente, `até ${f.urgencia_dias} dias`) + card('no_prazo', c.no_prazo);
+  document.getElementById('prog-confirmada').innerHTML = f.confirmada
+    ? `<div style="background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.35);border-radius:10px;padding:10px 14px;font-size:13px">✅ Programação de ${fmtDate(f.data)} confirmada por <b>${_escHtml(f.confirmada.confirmado_por || '')}</b> em ${_escHtml(String(f.confirmada.confirmado_em || '').slice(11, 16))}. Se mudar a ordem, confirme de novo.</div>`
+    : `<div style="background:rgba(240,180,41,.08);border:1px solid rgba(240,180,41,.35);border-radius:10px;padding:10px 14px;font-size:13px">Programação de ${fmtDate(f.data)} ainda <b>não confirmada</b>.</div>`;
+
+  if (!f.fila.length) {
+    tb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">Nenhum pedido com produção pendente.</td></tr>';
+  } else {
+    tb.innerHTML = f.fila.map((p, idx) => {
+      const dt = _progDiasTxt(p.dias);
+      const prods = p.itens.filter(i => i.a_produzir > 0).map(i => `<div style="font-size:12px;line-height:1.35"><span style="font-weight:600">${_escHtml(i.produto)}</span> · <b>${fmtNum(i.a_produzir)}</b></div>`).join('');
+      const rev = p.itens.filter(i => i.revenda).length;
+      const pul = p.pulo;
+      const ok = !pul;
+      return `<tr ${ok ? `draggable="true" ondragstart="_progDragStart(event, ${p.id})" ondragover="event.preventDefault()" ondrop="_progDrop(event, ${p.id})"` : ''} style="${pul ? 'opacity:.6;background:rgba(148,163,184,.06)' : p.selo === 'prioridade' ? 'background:rgba(139,92,246,.06)' : p.selo === 'atrasado' ? 'background:rgba(239,68,68,.04)' : ''}">
+        <td style="white-space:nowrap">${ok ? `<span style="cursor:grab;color:var(--muted)" title="Arraste para mudar a ordem">⠿</span> <b style="font-family:var(--font-head);font-size:18px;color:var(--accent)">${p.posicao}</b>` : '<span style="color:var(--muted)">—</span>'}</td>
+        <td><div style="font-weight:700">${_escHtml(p.numero)}</div><div style="font-size:12px;color:var(--muted)">${_escHtml(p.cliente || '')}</div><div style="font-size:11px;color:var(--muted)">Vend.: ${_escHtml(p.vendedor || '—')}</div></td>
+        <td>${prods}${rev ? `<div style="font-size:11px;color:var(--muted)">+ ${rev} item(ns) de revenda</div>` : ''}</td>
+        <td><div style="font-weight:600;font-size:13px">${_escHtml(p.cor_impressao || '—')}</div><div style="font-size:11px;color:${p.tem_arte ? '#34d399' : (p.arte_modo === 'igual' ? 'var(--muted)' : '#fb923c')}">${p.tem_arte ? 'Arte anexada' : (p.arte_modo === 'igual' ? 'Arte igual a pedido anterior' : (p.arte_modo === 'sem' ? 'Sem impressão' : 'Sem arte anexada'))}</div></td>
+        <td style="white-space:nowrap"><div style="font-weight:600">${p.prazo ? fmtDate(p.prazo) : '—'}</div><div style="font-size:12px;color:${dt.cor}">${dt.txt}</div></td>
+        <td><span class="pill" style="${pul ? 'background:rgba(148,163,184,.2);color:var(--text)' : PROG_SELO_ESTILO[p.selo]};font-weight:800;font-size:11px">${pul ? 'PULADO HOJE' : p.selo_rotulo}</span>
+          ${pul ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">${_escHtml(pul.motivo || '')} · ${_escHtml(pul.usuario || '')}</div>` : ''}
+          ${p.selo === 'prioridade' && p.prioridade_motivo ? `<div style="font-size:11px;color:var(--muted);margin-top:3px" title="${_escHtml(p.prioridade_motivo)}">${_escHtml(p.prioridade_motivo.slice(0, 50))}</div>` : ''}</td>
+        <td style="text-align:right"><div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;min-width:150px;max-width:200px;margin-left:auto">
+          ${ok ? `<button class="btn btn-sm btn-secondary" data-cor="cinza" title="Subir" onclick="_progMover(${p.id},-1)" ${idx === 0 ? 'disabled' : ''}>▲</button><button class="btn btn-sm btn-secondary" data-cor="cinza" title="Descer" onclick="_progMover(${p.id},1)">▼</button>` : ''}
+          <button class="btn btn-sm btn-secondary" data-cor="azul" onclick="imprimirFichas([${p.id}])" title="Imprimir a ficha deste pedido">🖨️ Ficha</button>
+          ${ok ? `<button class="btn btn-sm btn-secondary" data-cor="laranja" onclick="abrirPuloProg(${p.id}, '${_escHtml(p.numero)}')">⏭ Pular</button>`
+               : `<button class="btn btn-sm btn-secondary" data-cor="verde" onclick="desfazerPuloProg(${p.id})">↩ Voltar</button>`}
+          ${f.gestor ? `<button class="btn btn-sm btn-secondary" data-cor="roxo" title="Informações / prioridade" onclick="abrirProgInfo(${p.id})">✏️</button>` : ''}
+        </div></td></tr>`;
+    }).join('');
+  }
+  const pc = document.getElementById('prog-card-prioridades');
+  if (f.gestor) {
+    pc.style.display = '';
+    const pend = f.prioridades_pendentes || [];
+    document.getElementById('prog-prioridades').innerHTML = pend.length ? pend.map(p => `
+      <div style="background:var(--surface2);border:1px solid rgba(139,92,246,.35);border-radius:10px;padding:12px;margin-bottom:10px">
+        <div class="flex" style="justify-content:space-between;gap:8px"><b>${_escHtml(p.numero)} · ${_escHtml(p.cliente || '')}</b><span style="font-size:12px;color:var(--muted)">${_escHtml(p.vendedor || p.pedida_por || '')}</span></div>
+        <div style="font-size:13px;margin:6px 0">Motivo: “${_escHtml(p.motivo || '')}”</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Prazo ${p.prazo ? fmtDate(p.prazo) : '—'}${p.posicao_atual ? ' · hoje seria a posição ' + p.posicao_atual : ''}</div>
+        <div class="flex gap-2"><button class="btn btn-sm btn-primary" style="flex:1;background:#8b5cf6;border-color:#8b5cf6;color:#fff" onclick="decidirPrioridadeProg(${p.id}, true)">Aprovar</button>
+          <button class="btn btn-sm btn-danger" style="flex:1" onclick="decidirPrioridadeProg(${p.id}, false)">Recusar</button></div>
+      </div>`).join('') + `<div style="font-size:12px;color:var(--muted)">Limite: ${f.prioridade_limite} ao mesmo tempo (${f.prioridades_ativas} em uso).</div>`
+      : `<div style="font-size:13px;color:var(--muted)">Nenhum pedido de prioridade esperando. Limite: ${f.prioridade_limite} ao mesmo tempo (${f.prioridades_ativas} em uso).</div>`;
+  } else pc.style.display = 'none';
+}
+
+function _progIdsAtivos() { return (_progFila ? _progFila.fila : []).filter(p => !p.pulo).map(p => p.id); }
+async function _progSalvarOrdem(ids) {
+  try { await api('/programacao/ordem', 'PUT', { data: _progFila.data, pedido_ids: ids }); }
+  catch (e) { showAlert(e.message, 'danger'); }
+  loadProgramacao();
+}
+let _progArrastando = null;
+function _progDragStart(ev, id) { _progArrastando = id; ev.dataTransfer.effectAllowed = 'move'; }
+function _progDrop(ev, alvo) {
+  ev.preventDefault();
+  if (!_progArrastando || _progArrastando === alvo) return;
+  const ids = _progIdsAtivos().filter(x => x !== _progArrastando);
+  const pos = ids.indexOf(alvo);
+  const origem = _progIdsAtivos().indexOf(_progArrastando), destino = _progIdsAtivos().indexOf(alvo);
+  ids.splice(origem < destino ? pos + 1 : pos, 0, _progArrastando);
+  _progArrastando = null;
+  _progSalvarOrdem(ids);
+}
+function _progMover(id, dir) {
+  const ids = _progIdsAtivos(); const i = ids.indexOf(id), j = i + dir;
+  if (i < 0 || j < 0 || j >= ids.length) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  _progSalvarOrdem(ids);
+}
+async function voltarRegraProgramacao() {
+  if (!confirm('Desfazer os ajustes de ordem deste dia? A fila volta a seguir só a regra.')) return;
+  try { await api('/programacao/ordem?data=' + _progFila.data, 'DELETE'); } catch (e) { showAlert(e.message, 'danger'); }
+  loadProgramacao();
+}
+async function confirmarProgramacao() {
+  if (!_progFila) return;
+  try { const r = await api('/programacao/confirmar', 'POST', { data: _progFila.data, pedido_ids: _progIdsAtivos() }); showAlert('✅ ' + r.mensagem); }
+  catch (e) { showAlert(e.message, 'danger'); }
+  loadProgramacao();
+}
+function abrirPuloProg(id, numero) {
+  document.getElementById('pp-pedido-id').value = id;
+  document.getElementById('pp-motivo').value = '';
+  document.getElementById('modal-prog-pular-title').textContent = 'Pular o pedido ' + numero + ' hoje';
+  openModal('modal-prog-pular');
+}
+async function confirmarPuloProg() {
+  const id = parseInt(document.getElementById('pp-pedido-id').value, 10);
+  const motivo = document.getElementById('pp-motivo').value.trim();
+  if (motivo.length < 3) { showAlert('Informe o motivo', 'danger'); return; }
+  try { const r = await api('/programacao/pular', 'POST', { pedido_id: id, motivo, data: _progFila.data }); showAlert(r.mensagem); closeModal('modal-prog-pular'); }
+  catch (e) { showAlert(e.message, 'danger'); }
+  loadProgramacao();
+}
+async function desfazerPuloProg(id) {
+  try { await api('/programacao/pular/' + id + '?data=' + _progFila.data, 'DELETE'); } catch (e) { showAlert(e.message, 'danger'); }
+  loadProgramacao();
+}
+async function decidirPrioridadeProg(id, aprovar) {
+  let obs = null;
+  if (!aprovar) { obs = prompt('Motivo da recusa (o vendedor vai ver):', ''); if (obs === null) return; }
+  try { const r = await api('/programacao/pedido/' + id + '/prioridade/decidir', 'POST', { aprovar, obs }); showAlert(r.mensagem); }
+  catch (e) { showAlert(e.message, 'danger'); }
+  loadProgramacao(); atualizarBadgeProgramacao();
+}
+function imprimirFichasDoDia() {
+  const ids = _progIdsAtivos();
+  if (!ids.length) { showAlert('Nenhum pedido na fila do dia', 'danger'); return; }
+  imprimirFichas(ids);
+}
+
+// ── Ficha impressa: frente (pedido com todos os itens) e verso (arte) ──
+async function imprimirFichas(ids) {
+  const w = window.open('', '_blank');
+  if (!w) { showAlert('O navegador bloqueou a janela de impressão. Libere pop-ups para este site.', 'danger'); return; }
+  w.document.write('<p style="font-family:Arial;padding:30px">Montando as fichas...</p>');
+  let d;
+  try {
+    const dataQ = (_progFila && document.getElementById('page-programacao') && document.getElementById('page-programacao').classList.contains('active')) ? '&data=' + _progFila.data : '';
+    d = await api('/programacao/fichas?ids=' + ids.join(',') + dataQ);
+  } catch (e) { w.document.body.innerHTML = '<p style="font-family:Arial;padding:30px;color:#b00">' + _escHtml(e.message) + '</p>'; return; }
+  const esc = v => _escHtml(v == null ? '' : String(v));
+  const nfmt = n => Number(n || 0).toLocaleString('pt-BR');
+  const dfmt = s => s ? String(s).slice(0, 10).split('-').reverse().join('/') : '—';
+  const ARTE = { nova: 'Arte nova', igual: 'Igual ao pedido', sem: 'Sem impressão' };
+  const paginas = d.fichas.map(f => {
+    const i = f.info || {};
+    const prod = f.itens.filter(x => !x.revenda);
+    // tira a anotação técnica "Arquivo importado: ..." que o sistema grava no fim da observação
+    const obsPed = String(f.obs_pedido || '').replace(/\s*Arquivo importado:.*$/is, '').trim();
+    const totalProd = prod.reduce((a, x) => a + (x.a_produzir || 0), 0);
+    const diasTxt = f.dias == null ? '' : (f.dias < 0 ? `atrasado ${-f.dias} dia(s)` : f.dias === 0 ? 'vence hoje' : `faltam ${f.dias} dia(s)`);
+    const seloBox = f.selo === 'prioridade'
+      ? `<div class="box selo prio"><div class="big">★ PRIORIDADE</div><div class="sub">${f.prioridade_decidida_por ? 'Aprovada por ' + esc(f.prioridade_decidida_por) : ''}${f.prioridade_motivo ? ' · ' + esc(f.prioridade_motivo) : ''}</div></div>`
+      : `<div class="box selo ${f.selo}"><div class="big">${esc(f.selo_rotulo)}</div><div class="sub">${esc(diasTxt)}</div></div>`;
+    const arteModo = i.arte_modo ? ARTE[i.arte_modo] + (i.arte_modo === 'igual' && i.arte_ref ? ' ' + esc(i.arte_ref) : '') : '—';
+    const linhas = f.itens.map(x => `<tr class="${x.revenda ? 'rev' : ''}"><td>${esc(x.codigo)}</td><td class="pn">${esc(x.produto)}${x.descricao && x.descricao !== x.produto ? `<div class="desc">${esc(x.descricao)}</div>` : ''}</td>
+      <td class="r">${nfmt(x.quantidade)}</td><td class="r b">${x.revenda ? '—' : nfmt(x.a_produzir)}</td><td class="t">${x.revenda ? 'REVENDA' : 'PRODUÇÃO'}</td></tr>`).join('');
+    const frente = `<section class="folha">
+      <div class="topo"><div><div class="emp">PRATIC RIO PRETO</div><div class="tit">FICHA DE PRODUÇÃO</div><div class="mini">Impressa em ${esc(d.impresso_em)} por ${esc(d.impresso_por)}</div></div>
+        <div class="num"><div class="mini">Pedido</div><div class="n">${esc(f.numero)}</div></div></div>
+      <div class="linha3">
+        <div class="box pos"><div class="lab">POSIÇÃO NA FILA</div><div class="big">${f.posicao ? f.posicao + 'º' : '—'}</div></div>
+        ${seloBox}
+        <div class="box"><div class="lab">PRAZO</div><div class="big2">${dfmt(f.prazo)}</div><div class="sub">${esc(diasTxt)}</div></div>
+      </div>
+      <div class="cli"><span><b>Cliente:</b> ${esc(f.cliente)}${f.fantasia ? ' – ' + esc(f.fantasia) : ''}</span><span><b>Vendedor:</b> ${esc(f.vendedor || '—')}</span>
+        <span><b>Cidade:</b> ${esc(f.cidade || '—')}${f.uf ? '/' + esc(f.uf) : ''}</span><span><b>Lançamento:</b> ${dfmt(f.lancado_em)}</span></div>
+      <div class="box info"><div class="lab">INFORMAÇÕES PARA A PRODUÇÃO</div>
+        <div class="g3">${i.marca ? `<div><div class="mini">Marca do copo</div><div class="v">${esc(i.marca)}</div></div>` : ''}
+          ${i.cor_impressao ? `<div><div class="mini">Cor da impressão</div><div class="v">${esc(i.cor_impressao)}</div></div>` : ''}
+          <div><div class="mini">Arte</div><div class="v">${arteModo}</div></div></div>
+        ${i.observacao ? `<div class="destaque">📌 ${esc(i.observacao).replace(/\n/g, '<br>')}</div>` : ''}
+        ${!i.marca && !i.cor_impressao && !i.observacao && !i.arte_modo && !obsPed ? '<div class="obs" style="color:#555">O vendedor não preencheu as informações para a produção.</div>' : ''}
+      </div>
+      <table class="itens"><thead><tr><th>CÓD.</th><th>PRODUTO</th><th class="r">PEDIDO</th><th class="r">A PRODUZIR</th><th>TIPO</th></tr></thead><tbody>${linhas}</tbody>
+        <tfoot><tr><td colspan="3">${f.itens.length} item(ns) · ${prod.length} para produzir</td><td class="r b">${nfmt(totalProd)}</td><td></td></tr></tfoot></table>
+      ${obsPed && obsPed.trim() !== String(i.observacao || '').trim() ? `<div class="obsped"><b>Obs. do pedido:</b> ${esc(obsPed)}</div>` : ''}
+      <div class="anot"><div class="lab">ANOTAÇÕES DA PRODUÇÃO</div></div>
+      <div class="rod"><span>Pagamento não sai nesta ficha (fica com o comercial).</span><span>VERSO: arte do pedido →</span></div>
+    </section>`;
+    // VERSO: todas as artes do pedido (cada arquivo / cada página de PDF), juntas na mesma folha
+    // para economizar papel — até 4 por folha, na grade que deixa cada arte o maior possível.
+    const cab = (pg, tot) => `<div class="topo"><div><div class="emp">VERSO · ARTE DO PEDIDO${tot > 1 ? ` · FOLHA ${pg}/${tot}` : ''}</div><div class="mini">${esc(f.cliente)}${f.vendedor ? ' · vendedor ' + esc(f.vendedor) : ''}</div></div><div class="num"><div class="n">${esc(f.numero)}</div></div></div>`;
+    const imgsArte = f.artes_paginas || [];
+    let verso;
+    if (imgsArte.length) {
+      const grupos = _versoGrupos(imgsArte, 4);
+      verso = grupos.map((g, gi) => {
+        const gr = _versoGrade(g, 192, 250);
+        return `<section class="folha">${cab(gi + 1, grupos.length)}
+          <div class="arte-grade" style="grid-template-columns:repeat(${gr.cols},1fr);grid-template-rows:repeat(${gr.rows},1fr)">
+            ${g.map(x => `<div class="arte-cel"><img src="${API}${x.url}" alt="Arte do pedido"></div>`).join('')}
+          </div></section>`;
+      }).join('');
+    } else {
+      verso = `<section class="folha">${cab(1, 1)}
+      <div class="arte">${f.arte.tem ? '<div class="semarte">ARTE EM PDF — abrir no sistema (não foi possível gerar a imagem)</div>'
+        : i.arte_modo === 'igual' ? `<div class="semarte">ARTE IGUAL AO PEDIDO ${esc(i.arte_ref || 'ANTERIOR')}</div>`
+        : i.arte_modo === 'sem' ? '<div class="semarte">SEM IMPRESSÃO</div>'
+        : '<div class="semarte">SEM ARTE ANEXADA<br><span>confirmar com o vendedor</span></div>'}</div>
+    </section>`;
+    }
+    return frente + verso;
+  }).join('');
+  const css = `@page{size:A4;margin:9mm}*{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,sans-serif;color:#111}
+    .folha{height:277mm;display:flex;flex-direction:column;gap:10px;page-break-after:always;overflow:hidden}
+    .folha:last-child{page-break-after:auto}
+    .topo{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:3px solid #111;padding-bottom:8px}
+    .emp{font-size:12px;font-weight:800;letter-spacing:3px}.tit{font-size:26px;font-weight:800}.mini{font-size:10.5px;color:#444}
+    .num{text-align:right}.num .n{font-size:36px;font-weight:800;line-height:1}
+    .linha3{display:flex;gap:10px}.linha2{display:flex;gap:10px}
+    .box{border:1.5px solid #111;border-radius:7px;padding:8px 12px;flex:1}.box.pos,.box.grosso,.box.info{border-width:3px}.box.info{flex:none}
+    .selo{flex:2;display:flex;flex-direction:column;justify-content:center}.selo.prio{background:#111;color:#fff}.selo.atrasado,.selo.urgente{border-width:3px}
+    .lab{font-size:10.5px;font-weight:800;letter-spacing:1px}.big{font-size:26px;font-weight:800;line-height:1.1}.big2{font-size:21px;font-weight:800}.sub{font-size:11px}
+    .cli{display:grid;grid-template-columns:1fr 1fr;gap:3px 18px;font-size:12px}
+    .g3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:4px}.v{font-size:16px;font-weight:800}.obs{font-size:15px;margin-top:6px;line-height:1.45}
+    table.itens{width:100%;border-collapse:collapse;font-size:12px;border:2px solid #111}
+    .itens th{background:#e5e5e5;text-align:left;padding:5px 7px;font-size:10.5px}.itens td{padding:5px 7px;border-top:1px solid #bbb;vertical-align:top}
+    .itens .r{text-align:right}.itens .b{font-weight:800}.itens .t{font-size:10px;font-weight:700}.itens .pn{font-weight:700}.itens .desc{font-weight:400;font-size:10.5px;color:#444}
+    .itens tr.rev td{color:#666}.itens tr.rev .pn{font-weight:400}.itens tfoot td{border-top:2px solid #111;font-weight:700;font-size:11px}
+    .destaque{font-size:18px;font-weight:800;line-height:1.4;margin-top:8px;padding:8px 12px;border:2.5px solid #111;border-radius:6px;background:#efefef;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    .obsped{font-size:15px;line-height:1.45;border:1.5px solid #111;border-radius:7px;padding:8px 12px}
+    .anot{flex:1;min-height:70px;border:1.5px dashed #111;border-radius:7px;padding:6px 10px}
+    .rod{display:flex;justify-content:space-between;font-size:10px;color:#444;border-top:1px solid #bbb;padding-top:5px}
+    .arte{flex:1;min-height:0;display:flex;align-items:flex-start;justify-content:center;overflow:hidden}
+    .arte img{width:100%;height:100%;object-fit:contain;object-position:center top;image-rendering:auto}
+    .arte-grade{flex:1;min-height:0;display:grid;gap:4mm}
+    .arte-cel{min-height:0;min-width:0;display:flex;align-items:center;justify-content:center;overflow:hidden}
+    .arte-grade:has(.arte-cel:only-child) .arte-cel{align-items:flex-start}
+    .arte-cel img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain}
+    .semarte{font-size:26px;font-weight:800;text-align:center}.semarte span{font-size:15px;font-weight:400}
+    @media screen{body{background:#888}.folha{background:#fff;width:210mm;margin:12px auto;padding:9mm;height:297mm}}`;
+  w.document.open();
+  w.document.write(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Fichas de produção</title><style>${css}</style></head><body>${paginas || '<p>Nenhuma ficha.</p>'}</body></html>`);
+  w.document.close();
+  const imprimir = () => { try { w.focus(); w.print(); } catch (e) {} };
+  const imgs = Array.from(w.document.images);
+  if (!imgs.length) { setTimeout(imprimir, 300); return; }
+  let falta = imgs.length;
+  const pronto = () => { if (--falta <= 0) setTimeout(imprimir, 200); };
+  imgs.forEach(im => { if (im.complete) pronto(); else { im.onload = pronto; im.onerror = pronto; } });
+  setTimeout(() => { if (falta > 0) { falta = 0; imprimir(); } }, 8000);
+}
+window.imprimirFichas = imprimirFichas;
+
+// Divide as artes em folhas de até `max`, equilibrando (5 artes = 3 + 2, não 4 + 1).
+function _versoGrupos(lista, max) {
+  const folhas = Math.ceil(lista.length / max);
+  const por = Math.ceil(lista.length / folhas);
+  const out = [];
+  for (let i = 0; i < lista.length; i += por) out.push(lista.slice(i, i + por));
+  return out;
+}
+// Escolhe colunas x linhas que deixam a menor arte o maior possível na área (mm) do verso.
+function _versoGrade(imgs, W, H) {
+  const k = imgs.length, gap = 4;
+  let melhor = { cols: 1, rows: k, nota: -1 };
+  for (let cols = 1; cols <= k; cols++) {
+    const rows = Math.ceil(k / cols);
+    const cw = (W - gap * (cols - 1)) / cols, ch = (H - gap * (rows - 1)) / rows;
+    const nota = Math.min(...imgs.map(x => Math.min(cw / (x.w || 1000), ch / (x.h || 1414))));
+    if (nota > melhor.nota + 1e-9) melhor = { cols, rows, nota };
+  }
+  return melhor;
+}
+
+
+// ═══ Ficha individual de controle de fornecimento de EPI (modelo padrão da empresa) ═══
+const EPI_FICHA_EMPRESA_PADRAO = 'PEDRO M BUENO E ROSSINI LTDA';
+const EPI_FICHA_LINHAS = 18;   // linhas da tabela que enchem uma folha A4 deitada
+let _epiFichaCols = [];
+function _epiFichaModo() {
+  const m = (document.querySelector('input[name="epi-ficha-modo"]:checked') || {}).value;
+  document.getElementById('epi-ficha-preenchida').style.display = m === 'preenchida' ? '' : 'none';
+}
+async function abrirFichaEPI() {
+  try { _epiFichaCols = await api('/colaboradores/'); } catch (e) { _epiFichaCols = []; }
+  const sel = document.getElementById('epi-ficha-col');
+  const ativos = (_epiFichaCols || []).filter(c => c.ativo !== 0).sort((a, b) => String(a.nome).localeCompare(String(b.nome), 'pt-BR'));
+  sel.innerHTML = ativos.map(c => `<option value="${c.id}">${_escHtml(c.nome)}${c.nome_completo && c.nome_completo !== c.nome ? ' — ' + _escHtml(c.nome_completo) : ''}</option>`).join('');
+  sel.onchange = () => { const c = ativos.find(x => String(x.id) === sel.value); document.getElementById('epi-ficha-funcao').value = c ? String(c.cargo || c.tipo || '').toUpperCase() : ''; };
+  const filtro = document.getElementById('epi-filtro-col');
+  if (filtro && filtro.value) {
+    sel.value = filtro.value;
+    document.querySelector('input[name="epi-ficha-modo"][value="preenchida"]').checked = true;
+  }
+  sel.onchange();
+  let emp = EPI_FICHA_EMPRESA_PADRAO;
+  try { emp = localStorage.getItem('epi_ficha_empresa') || emp; } catch (e) {}
+  document.getElementById('epi-ficha-empresa').value = emp;
+  _epiFichaModo();
+  openModal('modal-epi-ficha');
+}
+async function imprimirFichaEPI() {
+  const modo = (document.querySelector('input[name="epi-ficha-modo"]:checked') || {}).value || 'branco';
+  const empresa = document.getElementById('epi-ficha-empresa').value.trim() || EPI_FICHA_EMPRESA_PADRAO;
+  try { localStorage.setItem('epi_ficha_empresa', empresa); } catch (e) {}
+  let totalLinhas = parseInt(document.getElementById('epi-ficha-linhas').value, 10);
+  if (isNaN(totalLinhas) || totalLinhas < 5) totalLinhas = EPI_FICHA_LINHAS;
+  const opt = { empresa, totalLinhas: Math.min(totalLinhas, 80) };
+  if (modo === 'preenchida') {
+    opt.colId = document.getElementById('epi-ficha-col').value;
+    if (!opt.colId) { showAlert('Escolha o funcionário', 'danger'); return; }
+    opt.funcao = document.getElementById('epi-ficha-funcao').value.trim();
+    opt.incluirEntregas = document.getElementById('epi-ficha-entregas').checked;
+  }
+  closeModal('modal-epi-ficha');
+  gerarFichaEPI(opt);
+}
+
+// Comprovante = a ficha individual preenchida do funcionário (modelo da empresa)
+async function gerarComprovante(colaboradorId = null) {
+  let colId = colaboradorId || document.getElementById('epi-filtro-col')?.value || '';
+  if (!colId) {
+    const ids = [...new Set((EPI_ENTREGAS_ATUAIS || []).map(r => String(r.colaborador_id)).filter(Boolean))];
+    if (ids.length === 1) colId = ids[0];
+  }
+  if (!colId) { showAlert('Selecione um funcionário no filtro ou clique no botão de comprovante da linha do funcionário.', 'danger'); return; }
+  gerarFichaEPI({ colId, incluirEntregas: true });
+}
+
+async function gerarFichaEPI(opt) {
+  opt = opt || {};
+  let empresa = opt.empresa;
+  if (!empresa) { empresa = EPI_FICHA_EMPRESA_PADRAO; try { empresa = localStorage.getItem('epi_ficha_empresa') || empresa; } catch (e) {} }
+  const w = window.open('', '_blank');
+  if (!w) { showAlert('O navegador bloqueou a janela de impressão. Libere pop-ups para este site.', 'danger'); return; }
+  w.document.write('<p style="font-family:Arial;padding:30px">Montando a ficha...</p>');
+  let nome = '', funcao = opt.funcao || '', entregas = [], dataFicha = '';
+  if (opt.colId) {
+    try {
+      const c = await api('/colaboradores/' + opt.colId);
+      nome = (c.nome_completo || '').trim();
+      // A ficha é documento: precisa do nome completo. Se o cadastro não tem, pede agora e já grava.
+      if (!nome) {
+        const inf = (w.prompt ? w : window).prompt(`A ficha de EPI é um documento e precisa do NOME COMPLETO.\n\nO cadastro de "${c.nome}" ainda não tem. Digite o nome completo (fica salvo no cadastro):`, c.nome || '');
+        if (inf === null) { w.close(); return; }
+        nome = inf.trim() || c.nome || '';
+        if (inf.trim() && inf.trim() !== c.nome) {
+          try { await api('/colaboradores/' + c.id, 'PUT', { nome: c.nome, tipo: c.tipo, maquina_id: c.maquina_id, ativo: c.ativo == null ? 1 : c.ativo, nome_completo: inf.trim() }); } catch (e) {}
+        }
+      }
+      if (!funcao) funcao = String(c.cargo || c.tipo || '').toUpperCase();
+      if (opt.incluirEntregas !== false) {
+        entregas = (await api('/epi/entregas?colaborador_id=' + opt.colId)) || [];
+        entregas.sort((a, b) => String(a.data_entrega || '').localeCompare(String(b.data_entrega || '')) || (a.id - b.id));
+      }
+    } catch (e) { w.document.body.innerHTML = '<p style="font-family:Arial;padding:30px;color:#b00">' + _escHtml(e.message) + '</p>'; return; }
+    dataFicha = new Date().toLocaleDateString('pt-BR');
+  }
+  const esc = v => _escHtml(v == null ? '' : String(v));
+  const df = s => s ? String(s).slice(0, 10).split('-').reverse().join('/') : '';
+  const linhas = entregas.map(e => `<tr><td class="tl">${esc(e.epi_nome)}</td><td>${esc(e.epi_ca || '')}</td><td>${esc(e.quantidade || 1)}</td><td>${df(e.data_entrega)}</td><td>${df(e.data_devolucao)}</td><td></td></tr>`);
+  // Folha A4 deitada cheia: total fixo de linhas; o que não tem EPI fica em branco
+  const total = opt.totalLinhas || EPI_FICHA_LINHAS;
+  const linhasBranco = Math.max(total - entregas.length, 2);
+  for (let k = 0; k < linhasBranco; k++) linhas.push('<tr><td class="tl">&nbsp;</td><td></td><td></td><td></td><td></td><td></td></tr>');
+  const declaracao = 'Recebi o(s) Equipamento(s) de Proteção Individual abaixo discriminados para serem usados no exercício de minhas funções, de acordo com a portaria nº 3214 - NR-06, tendo sido devidamente treinado para usar os mesmos. Estou ciente de que o uso incorreto ou não uso, implicará em insubordinação sujeita às sanções disciplinares conforme normas estabelecidas na CLT. A perda, destruição precoce, por mau uso ou falta de cuidado do EPI, fica a Empresa com o direito a efetuar o desconto em seu salário na forma estabelecida do art. 462 da CLT. Minhas assinaturas apostas ou rubrica no local indicado nesta ficha conforme minha concordância.';
+  // Layout igual à ficha de papel: empresa / título / Nome | Função / declaração em toda a largura /
+  // Data | Assinatura do colaborador / tabela
+  const css = `@page{size:A4 landscape;margin:8mm}*{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,sans-serif;color:#111}
+    .cab{border:1.5px solid #111;border-bottom:none}
+    .topo{height:14px;border-bottom:1px solid #111}
+    .emp{text-align:center;font-size:27px;padding:8px 6px 6px;border-bottom:1px solid #111}
+    .tit{text-align:center;font-size:12.5px;font-weight:700;padding:5px 6px;letter-spacing:.3px;border-bottom:1.5px solid #111}
+    .row{display:grid;grid-template-columns:64% 36%}
+    .row>div{padding:4px 8px;font-size:12px}.row>div+div{border-left:1.5px solid #111}
+    .lab{font-weight:700}.val{font-size:14px;margin-left:6px}
+    .dec{font-size:10.5px;line-height:1.4;text-align:justify;text-indent:40px;padding:6px 8px;border-top:1.5px solid #111}
+    .row.dt{border-top:1.5px solid #111}.row.dt>div{min-height:70px;display:flex;align-items:flex-end;padding-bottom:6px}
+    .ass{justify-content:center}.ass .traco{width:92%;border-top:1px solid #111;padding-top:3px;text-align:center;font-size:12px}
+    table{width:100%;border-collapse:collapse;border:1.5px solid #111;table-layout:fixed}
+    th{font-size:11.5px;border:1px solid #111;padding:3px 4px;background:#fff}
+    td{border:1px solid #111;height:26px;font-size:11.5px;text-align:center;padding:2px 5px}
+    td.tl{text-align:left}
+    thead{display:table-header-group}tr{page-break-inside:avoid}
+    @media screen{body{background:#888}.folha{background:#fff;width:297mm;min-height:210mm;margin:12px auto;padding:8mm}}`;
+  const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Ficha de EPI${nome ? ' - ' + esc(nome) : ''}</title><style>${css}</style></head><body><div class="folha">
+    <div class="cab">
+      <div class="emp">${esc(empresa)}</div>
+      <div class="tit">FICHA INDIVIDUAL DE CONTROLE DE FORNECIMENTO DE EPI´S</div>
+      <div class="row"><div><span class="lab">NOME:</span><span class="val">${esc(nome)}</span></div><div><span class="lab">FUNÇÃO:</span><span class="val">${esc(funcao)}</span></div></div>
+      <div class="dec">${declaracao}</div>
+      <div class="row dt"><div><span class="lab">Data:</span><span class="val">${dataFicha || '______ / ______ / __________'}</span></div>
+        <div class="ass"><div class="traco">Assinatura do Colaborador</div></div></div>
+    </div>
+    <table>
+      <colgroup><col style="width:30%"><col style="width:8%"><col style="width:6%"><col style="width:10%"><col style="width:10%"><col style="width:36%"></colgroup>
+      <thead><tr><th rowspan="2">TIPO DE EPI</th><th rowspan="2">CA</th><th rowspan="2">QUANT.</th><th colspan="2">DATA</th><th rowspan="2">ASSINATURA</th></tr>
+        <tr><th>ENTREGA</th><th>DEVOLUÇÃO</th></tr></thead>
+      <tbody>${linhas.join('')}</tbody>
+    </table></div></body></html>`;
+  w.document.open(); w.document.write(html); w.document.close();
+  setTimeout(() => { try { w.focus(); w.print(); } catch (e) {} }, 300);
+}

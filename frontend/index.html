@@ -12,7 +12,7 @@
     document.documentElement.setAttribute('data-theme', savedTheme);
   })();
 </script>
-<link rel="stylesheet" href="css/common.css?v=17">
+<link rel="stylesheet" href="css/common.css?v=20261109c">
 <style>
   .nav-item[data-page="comunicacao"] { color:#25d366; }
   .nav-item[data-page="comunicacao"] .icon svg { display:inline-block; }
@@ -22,6 +22,7 @@
   }
   .nav-item.com-pulse { animation: comPulse 1.5s ease-in-out infinite; border-radius:8px; }
 </style>
+<script src="/js/ambiente.js?v=20261125a" defer></script>
 </head>
 <body class="has-sidebar">
 
@@ -511,13 +512,103 @@
     </div>
 
     <!-- PEDIDOS -->
+    <div class="page" id="page-programacao">
+      <div class="flex items-center" style="justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+        <div>
+          <div class="section-title" style="margin:0">📋 Programação da Produção <span id="prog-teste-badge" class="pill pill-warn" style="display:none;margin-left:6px;font-size:11px">em teste · só gestor</span></div>
+          <div style="font-size:13px;color:var(--muted);margin-top:4px">A fila já vem na ordem da regra. Arraste as linhas (ou use ▲▼) para ajustar — ex.: juntar pedidos da mesma cor — e confirme a programação do dia.</div>
+        </div>
+        <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+          <label for="prog-data" style="font-size:13px">Dia</label>
+          <input type="date" id="prog-data" style="max-width:160px" onchange="loadProgramacao()">
+          <button class="btn btn-secondary" data-cor="cinza" onclick="voltarRegraProgramacao()" id="prog-btn-regra" style="display:none">↺ Voltar à ordem da regra</button>
+          <button class="btn btn-secondary" data-cor="verde" onclick="confirmarProgramacao()">✅ Confirmar programação</button>
+          <button class="btn btn-primary" onclick="imprimirFichasDoDia()">🖨️ Imprimir fichas do dia</button>
+        </div>
+      </div>
+      <div id="prog-confirmada" style="margin-bottom:12px"></div>
+      <div id="prog-contadores" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px"></div>
+      <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start">
+        <div class="table-wrap" style="flex:999 1 640px;min-width:0">
+          <div class="table-head"><span class="table-head-title">Fila do dia</span><span style="font-size:12px;color:var(--muted)">Prioridade → Atrasado → Urgente → Ordem de chegada</span></div>
+          <div style="overflow-x:auto">
+            <table>
+              <thead><tr><th style="width:70px">#</th><th>Pedido / Cliente</th><th>Produtos a produzir</th><th>Impressão</th><th>Prazo</th><th>Situação</th><th style="text-align:right">Ações</th></tr></thead>
+              <tbody id="prog-tbody"><tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">Carregando...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div style="flex:1 1 280px;max-width:360px;display:flex;flex-direction:column;gap:16px">
+          <div class="card" id="prog-card-prioridades" style="display:none">
+            <div style="font-family:var(--font-head);font-weight:700;margin-bottom:10px">🟣 Pedidos de prioridade</div>
+            <div id="prog-prioridades"></div>
+          </div>
+          <div class="card">
+            <div style="font-family:var(--font-head);font-weight:700;margin-bottom:10px">Como a fila é montada</div>
+            <div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+              <div><span class="pill" style="background:rgba(139,92,246,.18);color:#a78bfa">1 · PRIORIDADE</span> pedida pelo vendedor e aprovada pelo gestor</div>
+              <div><span class="pill pill-danger">2 · ATRASADO</span> o prazo já passou</div>
+              <div><span class="pill pill-warn">3 · URGENTE</span> vence em até <b id="prog-urg-dias">3</b> dias</div>
+              <div><span class="pill pill-success">4 · NO PRAZO</span> por ordem de chegada</div>
+              <div style="color:var(--muted);font-size:12px">Pedido pulado no dia vai para o fim (motivo registrado) e volta na próxima programação.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="page" id="page-pedidos">
-      <div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
+      <div id="ped-tabs-row" style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
         <button class="btn btn-secondary" id="ptab-fila" onclick="switchPedidosTab('fila')" style="border-color:var(--accent);color:var(--accent)">🏭 Fila de Produção</button>
         <button class="btn btn-secondary" id="ptab-programacao" onclick="switchPedidosTab('programacao')">🗓️ Programar Separação <span style="font-size:10px;background:var(--danger);color:#fff;padding:1px 6px;border-radius:4px;margin-left:4px;font-weight:700;vertical-align:1px">NOVO</span></button>
         <button class="btn btn-secondary" id="ptab-pedidos" onclick="switchPedidosTab('pedidos')">🧾 Pedidos</button>
         <button class="btn btn-secondary" id="ptab-clientes" onclick="switchPedidosTab('clientes')">👥 Clientes</button>
         <button class="btn btn-secondary" id="ptab-transportadora" onclick="switchPedidosTab('transportadora')">📦 Transportadora</button>
+        <button class="btn btn-secondary" id="ptab-acompanhamento" onclick="switchPedidosTab('acompanhamento')" style="display:none">⏱️ Acompanhamento</button>
+        <button class="btn btn-secondary" id="ptab-sac" onclick="switchPedidosTab('sac')" style="display:none">📥 Pedidos SAC <span id="ptab-sac-badge" title="Vendas do SAC esperando a sua decisão" style="display:none;font-size:10px;font-weight:700;padding:1px 6px;border-radius:10px;margin-left:4px;vertical-align:1px">0</span></button>
+      </div>
+      <div id="ped-sem-vendedor-banner"></div>
+
+      <!-- ACOMPANHAMENTO (Gestor): pedidos parados após a produção -->
+      <div id="ped-tab-acompanhamento" style="display:none">
+        <div id="acomp-conteudo"><div style="color:var(--muted);padding:24px">Carregando...</div></div>
+      </div>
+
+      <!-- PEDIDOS SAC (Gestor): caixa de entrada das vendas do SAC Varejo -->
+    <div id="ped-tab-sac" style="display:none">
+        <div class="sac-wrap">
+          <div class="sac-topo">
+            <div>
+              <div class="sac-titulo">Pedidos SAC — caixa de entrada</div>
+              <div class="sac-sub">Vendas com situação A no SAC Varejo. Você decide o destino de cada uma; orçamentos (L) e canceladas (C) nunca entram.</div>
+            </div>
+            <div class="sac-robo">
+              <span id="sac-robo-status" class="sac-robo-st">—</span>
+              <label for="sac-desde">Importar a partir de</label>
+              <input type="date" id="sac-desde" onchange="sacSalvarData(this.value)">
+              <label for="sac-auto-fabrica" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-size:12.5px" title="Venda em que todos os produtos já têm vínculo no de-para vai direto para a fábrica. Produto novo continua esperando a sua escolha.">
+                <input type="checkbox" id="sac-auto-fabrica" onchange="sacAutoFabrica(this.checked)"> Direto p/ fábrica quando já vinculado
+              </label>
+              <span id="sac-busca-num" style="display:flex;gap:6px;align-items:center">
+                <label for="sac-num" style="position:absolute;left:-9999px">Número da venda no SAC</label>
+                <input id="sac-num" placeholder="Nº da venda no SAC" title="Um ou vários números (separados por vírgula ou espaço). O robô busca no SAC e importa na hora." style="width:170px" onkeydown="if(event.key==='Enter')sacBuscarNoSac()">
+                <button class="btn btn-secondary" id="sac-btn-num" onclick="sacBuscarNoSac()">🔎 Buscar no SAC</button>
+              </span>
+              <button class="btn btn-primary" id="sac-btn-sync" onclick="sacSincronizar()">↻ Sincronizar agora</button>
+              <label class="btn btn-secondary" style="margin:0;cursor:pointer" title="Enquanto o robô não lê sozinho: envie os PDFs baixados da impressora do SAC">
+                📄 Enviar PDFs do SAC<input type="file" accept=".pdf" multiple style="display:none" onchange="sacEnviarPdfs(this)">
+              </label>
+            </div>
+          </div>
+          <div class="sac-abas" id="sac-abas"></div>
+          <div id="sac-cancelamentos"></div>
+          <div id="sac-lista"><p style="color:var(--muted)">Carregando…</p></div>
+          <div class="sac-rodape">
+            <div class="sac-info"><div class="sac-info-t">De-para de produtos</div><div>Produto do SAC (marca + tamanho) → produto do estoque PRATIC. Cada produto novo é escolhido uma vez.</div><a href="#" onclick="sacAbrirDepara();return false" style="color:var(--accent);font-weight:600">Abrir tabela</a></div>
+            <div class="sac-info"><div class="sac-info-t">Fica de fora sozinho</div><div>Orçamentos (L) e vendas já canceladas (C). Se um L virar A, entra na próxima leitura.</div></div>
+            <div class="sac-info"><div class="sac-info-t">Cancelamento com produção</div><div>Só avisa — nada é excluído sozinho quando já houve produção ou baixa de estoque.</div></div>
+          </div>
+        </div>
       </div>
 
       <!-- FILA DE PRODUÇÃO -->
@@ -573,8 +664,12 @@
               <option value="">Todos os status</option>
               <option value="aberto">Aberto</option>
               <option value="em_producao">Em produção</option>
-              <option value="produzido">Produzido</option>
+              <option value="produzido">Produzido (aguardando vendedor)</option>
+              <option value="em_estoque">Em estoque do cliente</option>
+              <option value="aguardando_nf">Aguardando NF</option>
+              <option value="aguardando_retirada">Aguardando retirada</option>
               <option value="enviado">Enviado (em trânsito)</option>
+              <option value="retirado">Retirado</option>
               <option value="entregue">Entregue</option>
             </select>
             <select id="ped-prazo-filtro" onchange="loadPedidos()" style="min-width:150px">
@@ -596,6 +691,7 @@
             </select>
           </div>
           <div class="flex gap-2 items-center" style="flex-shrink: 0; align-self: flex-start;">
+            <button class="btn btn-secondary" onclick="abrirRelatorioAbertos()" title="Relatório dos pedidos em aberto: por prazo, com o que falta produzir. Imprime ou salva em PDF.">📊 Relatório em aberto</button>
             <button class="btn btn-secondary" onclick="openModalImportarPedido()" data-perm-importar="pedidos">📎 Importar Pedido</button>
             <button class="btn btn-primary" onclick="abrirPDV()" data-perm-criar="pedidos">+ Novo Pedido</button>
           </div>
@@ -611,6 +707,7 @@
 
       <!-- CLIENTES -->
       <div id="ped-tab-clientes" style="display:none">
+        <div id="ped-clientes-novos"></div>
         <div class="flex items-center justify-between mb-4">
           <input type="text" id="ped-busca-cliente" placeholder="Buscar por nome ou CNPJ..." onkeyup="loadClientes()" style="max-width:300px">
           <div style="display:flex;gap:8px"><button class="btn btn-secondary" onclick="openModalImportarClientes()" data-perm-criar="pedidos">📥 Importar Clientes</button><button class="btn btn-primary" onclick="openModalCliente()" data-perm-criar="pedidos">+ Novo Cliente</button></div>
@@ -630,8 +727,9 @@
           <!-- Sub-abas (Esquerda) -->
           <div style="display:flex; gap:8px;">
             <button class="btn btn-sm btn-secondary" id="transp-btn-fila" onclick="switchTranspTab('fila')" style="border-color:var(--accent);color:var(--accent)">📦 Fila de Expedição</button>
-            <button class="btn btn-sm btn-secondary" id="transp-btn-entregues" onclick="switchTranspTab('entregues')">✅ Pedidos Entregues</button>
+            <button class="btn btn-sm btn-secondary" id="transp-btn-entregues" onclick="switchTranspTab('entregues')">✅ Entregues / Retirados</button>
             <button class="btn btn-sm btn-secondary" id="transp-btn-relatorios" onclick="switchTranspTab('relatorios')">📊 Relatórios</button>
+            <button class="btn btn-sm btn-secondary" id="transp-btn-cadastro" onclick="switchTranspTab('cadastro')">🚚 Transportadoras</button>
           </div>
           
           <!-- Filtros Dinâmicos (Direita) -->
@@ -641,10 +739,15 @@
               <input type="text" id="ped-transp-busca" placeholder="Buscar por nº do pedido..." oninput="loadTransportadora()" style="max-width:190px; height:32px; font-size:12px; padding:4px 8px;">
               <label style="font-size:13px; color:var(--muted)">Mostrar:</label>
               <select id="ped-transp-filtro" onchange="loadTransportadora()" style="min-width:190px; height:32px; font-size:12px; padding:4px 8px;">
-                <option value="a_despachar">A despachar (produzidos)</option>
-                <option value="enviado">Enviados (em trânsito)</option>
-                <option value="entregue">Entregues</option>
-                <option value="todos">Todos despachados</option>
+                <option value="pendentes" selected>📋 Pendentes (NF + retirada)</option>
+                <option value="aguardando_nf">🧾 Aguardando NF</option>
+                <option value="aguardando_retirada">🙋 Aguardando retirada</option>
+                <option value="separacao">📦 Separação / embalagem</option>
+                <option value="aguardando_vendedor">⏳ Aguardando vendedor (produzidos)</option>
+                <option value="enviado">🚚 Enviados (em trânsito)</option>
+                <option value="retirado">✅ Retirados</option>
+                <option value="entregue">📦 Entregues</option>
+                <option value="todos">Todos concluídos</option>
               </select>
               <div id="ped-transp-resumo" class="fila-resumo" style="margin-left:0; display:flex; gap:6px;"></div>
             </div>
@@ -660,6 +763,12 @@
             
             <!-- Filtros de Relatórios -->
             <div id="transp-filter-relatorios" style="display:none;"></div>
+
+            <!-- Filtros do cadastro de transportadoras -->
+            <div id="transp-filter-cadastro" style="display:none; align-items:center; gap:8px;">
+              <input type="text" id="transp-cad-busca" placeholder="Buscar transportadora..." oninput="loadCadastroTransp()" style="max-width:200px; height:32px; font-size:12px; padding:4px 8px;">
+              <button class="btn btn-sm btn-primary" id="transp-cad-novo" onclick="abrirModalTransp()">+ Nova transportadora</button>
+            </div>
           </div>
         </div>
 
@@ -668,8 +777,19 @@
           <div class="table-wrap">
             <div class="table-head"><span class="table-head-title">Transportadora / Expedição</span></div>
             <table>
-              <thead><tr><th>Nº Pedido</th><th>Cliente</th><th>Transportadora</th><th>NF</th><th>Rastreio</th><th>Vol.</th><th>Despacho</th><th>Frete Pago</th><th>Status</th><th></th></tr></thead>
+              <thead><tr><th>Nº Pedido</th><th>Cliente</th><th>Vendedor</th><th>Transportadora</th><th>Frete</th><th>Previsão</th><th>NF</th><th>Na etapa / Data</th><th>Status</th><th></th></tr></thead>
               <tbody id="ped-transp-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Cadastro de Transportadoras -->
+        <div id="transp-content-cadastro" style="display:none">
+          <div class="table-wrap">
+            <div class="table-head"><span class="table-head-title">Transportadoras cadastradas</span><span style="font-size:12px;color:var(--muted)">São as opções que o vendedor escolhe ao informar o frete</span></div>
+            <table>
+              <thead><tr><th>Nome</th><th>CNPJ</th><th>Telefone / Contato</th><th>Rastreio</th><th>Envios</th><th>Último envio</th><th>Frete total</th><th>Situação</th><th></th></tr></thead>
+              <tbody id="transp-cad-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -729,31 +849,107 @@
         <div id="envio-detalhe-content"></div>
         <div class="flex gap-2 justify-end" style="margin-top:16px;flex-wrap:wrap">
           <button class="btn btn-secondary" onclick="closeModal('modal-envio-detalhe')">Fechar</button>
-          <button class="btn btn-secondary" onclick="desfazerEnvio()" data-perm-editar="pedidos">↺ Desfazer Envio</button>
-          <button class="btn btn-primary" onclick="editarEnvioAPartirDoDetalhe()" data-perm-editar="pedidos">✏️ Editar Envio</button>
+          <button class="btn btn-secondary" onclick="desfazerEnvio()" data-perm-desfazer="expedicao">↺ Desfazer Envio</button>
+          <button class="btn btn-primary" onclick="editarEnvioAPartirDoDetalhe()" data-perm-despachar="expedicao">✏️ Editar Envio</button>
         </div>
       </div>
     </div>
 
     <!-- MODAL DESPACHAR -->
     <div class="modal-overlay" id="modal-despacho">
-      <div class="modal" style="max-width:560px;width:95vw">
-        <div class="modal-title">📦 Despachar pedido</div>
+      <div class="modal" style="max-width:640px;width:95vw;max-height:92vh;overflow-y:auto">
+        <div class="modal-title">📦 Lançar NF e despachar</div>
         <input type="hidden" id="desp-pedido-id">
-        <div id="desp-cabecalho" style="font-size:14px;color:var(--text);margin-bottom:16px;background:rgba(255,255,255,0.05);padding:10px 12px;border-radius:8px;border-left:4px solid var(--accent);line-height:1.6;"></div>
+        <input type="hidden" id="desp-remessa-id">
+        <div id="desp-cabecalho" style="font-size:14px;color:var(--text);margin-bottom:10px;background:rgba(255,255,255,0.05);padding:10px 12px;border-radius:8px;border-left:4px solid var(--accent);line-height:1.6;"></div>
+        <div id="desp-volumes-resumo" style="font-size:13px;margin-bottom:14px"></div>
         <div class="form-grid" style="margin-bottom:12px">
-          <div class="form-group" style="grid-column:1/-1"><label>Transportadora</label><input type="text" id="desp-transportadora" placeholder="Ex.: Jamef, Braspress, retirada..."></div>
-          <div class="form-group"><label>Nota Fiscal (NF-e)</label><input type="text" id="desp-nf"></div>
+          <div class="form-group" style="grid-column:1/-1"><label>Transportadora</label><select id="desp-transportadora"></select></div>
+          <div class="form-group"><label>Nota Fiscal (NF-e) *</label><input type="text" id="desp-nf"></div>
           <div class="form-group"><label>Código de rastreio/cotação</label><input type="text" id="desp-rastreio"></div>
           <div class="form-group"><label>Volumes</label><input type="number" id="desp-volumes" min="0" step="1" value="1"></div>
           <div class="form-group"><label>Frete (R$)</label><input type="number" id="desp-frete" min="0" step="0.01" value="0"></div>
           <div class="form-group"><label>Data do despacho</label><input type="date" id="desp-data" onchange="atualizarPrevisaoEntrega()"></div>
           <div class="form-group"><label>Previsão de entrega</label><input type="date" id="desp-previsao"></div>
           <div class="form-group" style="grid-column:1/-1"><label>Observações de envio</label><textarea id="desp-obs" rows="2" placeholder="Ex.: entregar após 14h, retirada no balcão..."></textarea></div>
+          <div class="form-group" style="grid-column:1/-1"><label>PDF da nota fiscal <span style="color:var(--muted);font-weight:400">(opcional — o vendedor consegue abrir)</span></label><div id="desp-nf-pdf"></div></div>
+        </div>
+        <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <div style="font-size:14px;font-weight:700">📍 Endereço de entrega</div>
+            <div id="desp-end-origem" style="font-size:11px;color:var(--muted)"></div>
+          </div>
+          <div class="form-grid" style="margin-bottom:8px">
+            <div class="form-group"><label>CEP</label>
+              <div style="display:flex;gap:6px"><input type="text" id="desp-end-cep" maxlength="9" placeholder="00000-000" onblur="buscarCepDespacho()" onkeydown="if(event.key==='Enter'){event.preventDefault();buscarCepDespacho();}" style="flex:1"><button type="button" class="btn btn-secondary btn-sm" onclick="buscarCepDespacho()" title="Buscar endereço pelo CEP">🔎</button></div>
+            </div>
+            <div class="form-group"><label>Número</label><input type="text" id="desp-end-numero"></div>
+            <div class="form-group" style="grid-column:1/-1"><label>Logradouro</label><input type="text" id="desp-end-logradouro"></div>
+            <div class="form-group"><label>Complemento</label><input type="text" id="desp-end-complemento"></div>
+            <div class="form-group"><label>Bairro</label><input type="text" id="desp-end-bairro"></div>
+            <div class="form-group"><label>Cidade</label><input type="text" id="desp-end-cidade"></div>
+            <div class="form-group"><label>UF</label><input type="text" id="desp-end-uf" maxlength="2" style="text-transform:uppercase"></div>
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer"><input type="checkbox" id="desp-end-atualizar-cad"> Atualizar também o cadastro do cliente com este endereço</label>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px">Sem marcar, o endereço vale só para este pedido — o cadastro do cliente não muda.</div>
         </div>
         <div class="flex gap-2 justify-end">
           <button class="btn btn-secondary" onclick="closeModal('modal-despacho')">Cancelar</button>
-          <button class="btn btn-primary" onclick="salvarDespacho()">📦 Confirmar despacho</button>
+          <button class="btn btn-primary" onclick="salvarDespacho()">📦 Salvar como despachado</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="modal-transportadora">
+      <div class="modal" style="max-width:560px;width:95vw">
+        <div class="modal-title" id="transp-modal-title">🚚 Nova transportadora</div>
+        <input type="hidden" id="transp-id">
+        <div class="form-grid" style="margin-bottom:12px">
+          <div class="form-group" style="grid-column:1/-1"><label>Nome *</label><input type="text" id="transp-nome" placeholder="Ex.: Braspress"></div>
+          <div class="form-group"><label>CNPJ</label><input type="text" id="transp-cnpj"></div>
+          <div class="form-group"><label>Telefone</label><input type="text" id="transp-telefone"></div>
+          <div class="form-group"><label>Contato</label><input type="text" id="transp-contato"></div>
+          <div class="form-group"><label>E-mail</label><input type="text" id="transp-email"></div>
+          <div class="form-group" style="grid-column:1/-1"><label>Site de rastreio</label><input type="text" id="transp-site" placeholder="https://..."></div>
+          <div class="form-group" style="grid-column:1/-1"><label>Observações</label><textarea id="transp-obs" rows="2"></textarea></div>
+          <div class="form-group"><label>Situação</label><select id="transp-ativo"><option value="1">Ativa — aparece para o vendedor</option><option value="0">Inativa — não aparece</option></select></div>
+        </div>
+        <div class="flex gap-2 justify-end">
+          <button class="btn btn-secondary" onclick="closeModal('modal-transportadora')">Cancelar</button>
+          <button class="btn btn-primary" onclick="salvarTransp()">💾 Salvar</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="modal-unificar-transp">
+      <div class="modal" style="max-width:480px;width:95vw">
+        <div class="modal-title">🔗 Unificar transportadora</div>
+        <input type="hidden" id="unif-de-id">
+        <div id="unif-texto" style="font-size:13px;color:var(--muted);margin-bottom:12px;line-height:1.6"></div>
+        <div class="form-group"><label>Juntar com</label><select id="unif-para"></select></div>
+        <div class="flex gap-2 justify-end" style="margin-top:14px">
+          <button class="btn btn-secondary" onclick="closeModal('modal-unificar-transp')">Cancelar</button>
+          <button class="btn btn-primary" onclick="confirmarUnificarTransp()">🔗 Unificar</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="modal-retirada">
+      <div class="modal" style="max-width:560px;width:95vw">
+        <div class="modal-title">✅ Lançar NF e registrar retirada</div>
+        <input type="hidden" id="ret-pedido-id">
+        <input type="hidden" id="ret-remessa-id">
+        <div id="ret-cabecalho" style="font-size:14px;color:var(--text);margin-bottom:16px;background:rgba(255,255,255,0.05);padding:10px 12px;border-radius:8px;border-left:4px solid var(--success);line-height:1.6;"></div>
+        <div class="form-grid" style="margin-bottom:12px">
+          <div class="form-group"><label>Nota Fiscal (NF-e) *</label><input type="text" id="ret-nf"></div>
+          <div class="form-group"><label>Data da retirada</label><input type="date" id="ret-data"></div>
+          <div class="form-group"><label>Volumes</label><input type="number" id="ret-volumes" min="0" step="1" value="1"></div>
+          <div class="form-group" style="grid-column:1/-1"><label>Observações</label><textarea id="ret-obs" rows="2" placeholder="Ex.: retirado por fulano, placa do veículo..."></textarea></div>
+          <div class="form-group" style="grid-column:1/-1"><label>PDF da nota fiscal <span style="color:var(--muted);font-weight:400">(opcional — o vendedor consegue abrir)</span></label><div id="ret-nf-pdf"></div></div>
+        </div>
+        <div class="flex gap-2 justify-end">
+          <button class="btn btn-secondary" onclick="closeModal('modal-retirada')">Cancelar</button>
+          <button class="btn btn-primary" onclick="salvarRetirada()">✅ Salvar como retirado</button>
         </div>
       </div>
     </div>
@@ -765,8 +961,12 @@
         <button class="btn btn-secondary" id="tab-separacao" onclick="switchEstoqueTab('separacao')">🗓️ Separação de Produção <span style="font-size:10px;background:var(--danger);color:#fff;padding:1px 6px;border-radius:4px;margin-left:4px;font-weight:700;vertical-align:1px">NOVO</span></button>
         <button class="btn btn-secondary" id="tab-movimentacoes" onclick="switchEstoqueTab('movimentacoes')">📋 Movimentações</button>
         <button class="btn btn-secondary" id="tab-perdas" onclick="switchEstoqueTab('perdas')">⚠️ Perdas</button>
+        <button class="btn btn-secondary" id="tab-estcliente" onclick="switchEstoqueTab('estcliente')">🏷️ Estoque de clientes</button>
         <button class="btn btn-secondary" id="tab-categorias" onclick="switchEstoqueTab('categorias')">🏷️ Categorias</button>
       </div>
+
+      <!-- ESTOQUE DE CLIENTES (copo personalizado guardado para o cliente) -->
+      <div id="est-tab-estcliente" style="display:none"><div id="ec-painel-adm"></div></div>
 
       <!-- PRODUTOS -->
       <div id="est-tab-produtos">
@@ -830,6 +1030,8 @@
               <option value="saida">Saídas</option>
               <option value="perda">Perdas</option>
               <option value="ajuste">Ajustes</option>
+              <option value="sobra">Sobras</option>
+              <option value="estorno">Estornos</option>
             </select>
           </div>
 
@@ -938,11 +1140,14 @@
 
         <div class="card">
           <div class="section-title" style="margin-top:0">💾 Fazer Backup</div>
-          <p style="font-size:13px;color:var(--muted);margin-bottom:20px;line-height:1.6">
-            Gera um arquivo <strong style="color:var(--text)">.db</strong> com todos os dados do sistema.
-            Guarde em local seguro — armazena clientes, pedidos, produção, estoque e configurações.
+          <p style="font-size:13px;color:var(--muted);margin-bottom:16px;line-height:1.6">
+            O <strong style="color:var(--text)">backup completo</strong> gera um arquivo <strong style="color:var(--text)">.zip</strong> com o banco de dados
+            (clientes, pedidos, produção, estoque e configurações) <strong style="color:var(--text)">e os PDFs das notas fiscais</strong> e anexos.
+            Guarde em local seguro.
           </p>
-          <button class="btn btn-primary" onclick="fazerBackup()" style="width:100%">⬇ Baixar Backup Agora</button>
+          <button class="btn btn-primary" onclick="fazerBackup('completo')" style="width:100%">⬇ Baixar Backup Completo (banco + notas fiscais)</button>
+          <div id="backup-info" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
+          <button class="btn btn-secondary btn-sm" onclick="fazerBackup('banco')" style="width:100%;margin-top:10px" title="Arquivo .db menor, sem os PDFs das notas fiscais">Só o banco de dados (.db, sem os PDFs)</button>
           <div style="margin-top:12px;font-size:12px;color:var(--muted)">
             💡 Recomendado: faça backup diariamente ou antes de grandes atualizações.
           </div>
@@ -951,7 +1156,7 @@
         <div class="card">
           <div class="section-title" style="margin-top:0">📂 Restaurar Backup</div>
           <p style="font-size:13px;color:var(--muted);margin-bottom:20px;line-height:1.6">
-            Restaura o banco de dados a partir de um arquivo <strong style="color:var(--text)">.db</strong> de backup.
+            Restaura a partir do backup completo <strong style="color:var(--text)">.zip</strong> (banco + PDFs das notas) ou de um <strong style="color:var(--text)">.db</strong> (só o banco).
             <strong style="color:var(--danger)">Atenção:</strong> os dados atuais serão substituídos.
           </p>
           <div style="border:2px dashed var(--border);border-radius:10px;padding:24px;text-align:center;cursor:pointer;margin-bottom:12px"
@@ -960,8 +1165,8 @@
                ondragleave="this.style.borderColor='var(--border)'"
                ondrop="handleRestoreDrop(event)">
             <div style="font-size:28px;margin-bottom:8px">📁</div>
-            <div style="font-size:13px;color:var(--muted)">Arraste o arquivo .db ou clique para selecionar</div>
-            <input type="file" id="restore-file" accept=".db" style="display:none" onchange="confirmarRestore(this.files[0])">
+            <div style="font-size:13px;color:var(--muted)">Arraste o arquivo .zip ou .db, ou clique para selecionar</div>
+            <input type="file" id="restore-file" accept=".zip,.db" style="display:none" onchange="confirmarRestore(this.files[0])">
           </div>
           <div id="backup-alert"></div>
         </div>
@@ -1032,7 +1237,8 @@
             </select>
           </div>
           <div class="flex gap-2">
-            <button class="btn btn-secondary" onclick="gerarComprovante()">🖨️ Comprovante</button>
+            <button class="btn btn-secondary" data-cor="azul" onclick="abrirFichaEPI()">📄 Ficha de EPI</button>
+            <button class="btn btn-secondary" title="Ficha de EPI preenchida do funcionário selecionado" onclick="gerarComprovante()">🖨️ Comprovante</button>
             <button class="btn btn-primary" onclick="openModalEntrega()" data-perm-criar="epi">+ Registrar Entrega</button>
           </div>
         </div>
@@ -1207,6 +1413,15 @@
             </div>
           </div>
 
+          <div class="section-title" style="margin-top:20px">Frete</div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>Divisor do peso cubado</label>
+              <input type="number" id="emp-frete_divisor" placeholder="6000" min="1" step="1">
+              <div style="font-size:11.5px;color:var(--muted);margin-top:4px">Peso cubado (kg) = altura × largura × comprimento (cm) ÷ este número. Vazio = 6.000.</div>
+            </div>
+          </div>
+
           <div style="margin-top:20px">
             <button class="btn btn-primary" onclick="salvarEmpresa()">💾 Salvar Dados</button>
           </div>
@@ -1269,6 +1484,54 @@
 
           <div id="perm-alert"></div>
 
+          <div class="card" style="margin-bottom:20px">
+            <div style="font-family:var(--font-head);font-weight:700;margin-bottom:6px">🧾 Portal do Vendedor</div>
+            <div style="font-size:13px;color:var(--muted);margin-bottom:12px">Mostrar ao vendedor (e no aviso “pedidos sem vendedor vinculado”) apenas pedidos lançados no sistema a partir desta data. Deixe em branco para mostrar todos.</div>
+            <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+              <label for="cfg-vendedor-desde" style="font-size:13px">Mostrar pedidos a partir de</label>
+              <input type="date" id="cfg-vendedor-desde" style="max-width:180px">
+              <button class="btn btn-sm btn-primary" onclick="salvarVendedorDesde()">💾 Salvar data</button>
+              <button class="btn btn-sm btn-secondary" onclick="document.getElementById('cfg-vendedor-desde').value='';salvarVendedorDesde()">Mostrar todos</button>
+              <span id="cfg-vendedor-desde-info" style="font-size:12px;color:var(--muted)"></span>
+            </div>
+            <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px">
+              <div style="font-size:13px;color:var(--muted);margin-bottom:10px">Cores do tempo parado em cada etapa (vendedor, Expedição e Acompanhamento): verde abaixo do amarelo; vermelho a partir do vermelho.</div>
+              <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+                <label for="cfg-prazo-amarelo" style="font-size:13px">🟡 Amarelo a partir de</label>
+                <input type="number" id="cfg-prazo-amarelo" min="0" step="1" style="max-width:80px"> <span style="font-size:13px">dias</span>
+                <label for="cfg-prazo-vermelho" style="font-size:13px;margin-left:10px">🔴 Vermelho a partir de</label>
+                <input type="number" id="cfg-prazo-vermelho" min="0" step="1" style="max-width:80px"> <span style="font-size:13px">dias</span>
+                <button class="btn btn-sm btn-primary" onclick="salvarPrazosParados()">💾 Salvar prazos</button>
+              </div>
+            </div>
+            <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px">
+              <div style="font-size:13px;color:var(--muted);margin-bottom:10px">Alertas para o vendedor e o Gestor: cotação de frete sem resposta do cliente e retirada que não acontece.</div>
+              <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+                <label for="cfg-cotacao-vencida" style="font-size:13px">📨 Cotação vencida após</label>
+                <input type="number" id="cfg-cotacao-vencida" min="1" step="1" style="max-width:80px"> <span style="font-size:13px">dias</span>
+                <label for="cfg-retirada-alerta" style="font-size:13px;margin-left:10px">🙋 Retirada atrasada após</label>
+                <input type="number" id="cfg-retirada-alerta" min="1" step="1" style="max-width:80px"> <span style="font-size:13px">dias</span>
+                <button class="btn btn-sm btn-primary" onclick="salvarPrazosAlerta()">💾 Salvar alertas</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:20px">
+            <div style="font-family:var(--font-head);font-weight:700;margin-bottom:6px">📋 Programação da Produção <span id="cfg-prog-badge" class="pill" style="margin-left:6px">—</span></div>
+            <div style="font-size:13px;color:var(--muted);margin-bottom:12px;line-height:1.6">Fila por prioridade e urgência, ficha da produção (frente e verso), informações do vendedor para a produção e pagamento do pedido.<br>
+              <b>Em teste</b> (desligado): só o Gestor vê e usa — nada muda para os setores. <b>Liberado</b>: aparece para os setores; a tela de Programação só para os perfis com a página <b>📋 Programação</b> marcada na tabela abaixo. Aprovar prioridade é sempre só do Gestor.</div>
+            <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+              <label class="flex gap-2 items-center" style="font-size:14px;font-weight:600;cursor:pointer">
+                <input type="checkbox" id="cfg-prog-liberada" style="width:18px;height:18px"> Liberar para os setores
+              </label>
+              <label for="cfg-urgencia-dias" style="font-size:13px;margin-left:14px">🟠 Urgente quando faltam até</label>
+              <input type="number" id="cfg-urgencia-dias" min="0" step="1" style="max-width:80px"> <span style="font-size:13px">dias</span>
+              <label for="cfg-prioridade-limite" style="font-size:13px;margin-left:10px">🟣 Máx. de prioridades</label>
+              <input type="number" id="cfg-prioridade-limite" min="1" step="1" style="max-width:80px">
+              <button class="btn btn-sm btn-primary" onclick="salvarConfigProgramacao()">💾 Salvar</button>
+            </div>
+          </div>
+
           <div class="table-wrap">
             <div class="table-head">
               <span class="table-head-title">Páginas × Perfis</span>
@@ -1282,6 +1545,7 @@
                   <th style="text-align:center">🏭 Produção</th>
                   <th style="text-align:center">🏢 Comercial</th>
                   <th style="text-align:center">📦 Estoque</th>
+                  <th style="text-align:center">🚚 Expedição</th>
                 </tr>
               </thead>
               <tbody id="perm-tbody"></tbody>
@@ -1407,6 +1671,9 @@
     </div>
 
     <!-- LISTA DE COMPRAS -->
+    <!-- PEDIDOS SAC: caixa de entrada das vendas do SAC Varejo (só gestor) -->
+
+
     <div class="page" id="page-lista-compras">
       <div class="flex gap-2 mb-4">
         <button class="btn btn-sm btn-primary" id="lc-tab-padrao" onclick="lcTrocarModo('padrao')">📋 Lista Padrão</button>
@@ -1416,7 +1683,7 @@
       <!-- MODO PADRÃO (não mexer — igual já era) -->
       <div id="lc-padrao-container">
         <div class="barra-fixa flex items-center justify-between mb-4" style="flex-wrap:wrap;gap:10px">
-          <p style="color:var(--muted);font-size:14px;margin:0">Copos descartável, copos de papel, copos de isopor e tampas descartável — agrupados por marca, tipo e tamanho. Em vermelho/amarelo, o que precisa de atenção.</p>
+          <p style="color:var(--muted);font-size:14px;margin:0">Copos descartável, copos de papel, copos de isopor, tampas descartável e garrafas plásticas — agrupados por marca, tipo e tamanho. Em vermelho/amarelo, o que precisa de atenção.</p>
           <div class="flex gap-2" style="flex-wrap:wrap">
             <div class="custom-multiselect" id="lc-marca-filtro-container" style="min-width:200px">
               <button class="multiselect-btn" onclick="toggleMultiselect(event, 'lc-marca-filtro-dropdown')">
@@ -1434,6 +1701,13 @@
                 </div>
               </div>
             </div>
+            <select id="lc-situacao-filtro" onchange="lcFiltroSit = this.value; renderListaCompras()" title="Mostrar só os produtos nessa situação" style="min-width:190px">
+              <option value="">Mostrar: padrão</option>
+              <option value="sem">⛔ Sem estoque (zero ou negativo)</option>
+              <option value="critico">🔴 Só críticos</option>
+              <option value="urgente">🔴🟡 Críticos e atenção</option>
+              <option value="todos">📋 Todos os produtos</option>
+            </select>
             <button class="btn btn-secondary" onclick="loadListaCompras()">↻ Atualizar</button>
             <button class="btn btn-secondary" onclick="imprimirListaCompras()">🖨️ Imprimir catálogo</button>
             <button class="btn btn-primary" onclick="gerarPedidoCompra()">🛒 Gerar pedido de compra</button>
@@ -1837,6 +2111,8 @@
                 <option value="saida">Saída</option>
                 <option value="perda">Perda</option>
                 <option value="ajuste">Ajuste</option>
+                <option value="sobra">Sobra</option>
+                <option value="estorno">Estorno</option>
               </select>
               <input type="date" id="rel-est-data-ini" style="display:none" onchange="loadRelEstoque()">
               <span id="rel-est-data-sep" style="display:none;color:var(--muted)">até</span>
@@ -2014,6 +2290,11 @@
             <input type="text" id="prod-pedido-manual" placeholder="Ou número manual" style="width: 150px; flex-shrink: 0;" onchange="buscarPedidoManual()">
           </div>
           <div id="prod-pedido-aviso" style="font-size:11px;margin-top:5px;min-height:14px;color:var(--muted)"></div>
+          <label id="prod-para-estoque-wrap" style="display:none;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:600;margin-top:6px;background:rgba(240,180,41,.08);border:1px solid rgba(240,180,41,.3);border-radius:8px;padding:8px 10px">
+            <input type="checkbox" id="prod-para-estoque" style="width:16px;height:16px;accent-color:var(--accent)">
+            🏷️ Este pedido vai para o estoque do cliente
+            <span id="prod-para-estoque-dica" style="font-weight:400;color:var(--muted);font-size:12px"></span>
+          </label>
         </div>
       </div>
       <!-- Toggle Lançamento Simplificado -->
@@ -2116,13 +2397,16 @@
 </div>
 
 <div class="modal-overlay" id="modal-colaborador">
-  <div class="modal">
-    <div class="modal-title">Cadastrar Colaborador</div>
+  <div class="modal" style="max-width:760px;width:96vw">
+    <div class="modal-title" id="modal-colaborador-title">Cadastrar Colaborador</div>
     <input type="hidden" id="col-id">
     <div class="form-grid">
       <div class="form-group" style="grid-column:1/-1">
-        <label>Nome</label>
-        <input type="text" id="col-nome">
+        <label for="col-nome">Nome na produção <span style="font-weight:400;color:var(--muted);font-size:12px">— é o nome que aparece em Produção Diária, Premiação e relatórios</span></label>
+        <div class="flex gap-2 items-center">
+          <input type="text" id="col-nome" style="flex:1">
+          <button type="button" class="btn btn-sm btn-secondary" data-cor="cinza" id="col-nome-destravar" style="display:none;white-space:nowrap" onclick="destravarNomeColaborador()">🔒 Alterar</button>
+        </div>
       </div>
       <div class="form-group">
         <label>Tipo</label>
@@ -2136,6 +2420,40 @@
         <select id="col-maquina"></select>
       </div>
     </div>
+
+    <details id="col-cadastro-completo" style="margin-top:14px;border:1px solid var(--border);border-radius:10px;padding:10px 14px">
+      <summary style="cursor:pointer;font-family:var(--font-head);font-weight:700">📋 Cadastro completo do funcionário <span style="font-weight:400;color:var(--muted);font-size:12px">(opcional)</span></summary>
+      <div style="font-size:12px;color:var(--muted);margin:8px 0 10px">Todos os campos são opcionais. O nome completo e o cargo saem na ficha de EPI.</div>
+      <div style="font-size:12px;font-weight:700;color:var(--accent);margin:4px 0 6px">DADOS PESSOAIS</div>
+      <div class="form-grid">
+        <div class="form-group" style="grid-column:1/-1"><label for="col-nome-completo">Nome completo</label><input type="text" id="col-nome-completo" placeholder="Como está no documento"></div>
+        <div class="form-group"><label for="col-cpf">CPF</label><input type="text" id="col-cpf" placeholder="000.000.000-00"></div>
+        <div class="form-group"><label for="col-rg">RG</label><input type="text" id="col-rg"></div>
+        <div class="form-group"><label for="col-data-nascimento">Data de nascimento</label><input type="date" id="col-data-nascimento"></div>
+        <div class="form-group"><label for="col-telefone">Telefone</label><input type="text" id="col-telefone" placeholder="(17) 99999-9999"></div>
+        <div class="form-group"><label for="col-email">E-mail</label><input type="text" id="col-email"></div>
+        <div class="form-group"><label for="col-contato-emergencia">Contato de emergência</label><input type="text" id="col-contato-emergencia" placeholder="Nome e telefone"></div>
+      </div>
+      <div style="font-size:12px;font-weight:700;color:var(--accent);margin:10px 0 6px">TRABALHO</div>
+      <div class="form-grid">
+        <div class="form-group"><label for="col-cargo">Cargo / função (sai na ficha de EPI)</label><input type="text" id="col-cargo" placeholder="Ex.: Operador de máquina"></div>
+        <div class="form-group"><label for="col-setor">Setor</label><input type="text" id="col-setor" placeholder="Ex.: Produção"></div>
+        <div class="form-group"><label for="col-data-admissao">Data de admissão</label><input type="date" id="col-data-admissao"></div>
+        <div class="form-group"><label for="col-pis">PIS</label><input type="text" id="col-pis"></div>
+        <div class="form-group"><label for="col-ctps">CTPS (nº / série)</label><input type="text" id="col-ctps"></div>
+      </div>
+      <div style="font-size:12px;font-weight:700;color:var(--accent);margin:10px 0 6px">ENDEREÇO</div>
+      <div class="form-grid">
+        <div class="form-group"><label for="col-cep">CEP</label><input type="text" id="col-cep" placeholder="00000-000" onblur="buscarCepColaborador()"></div>
+        <div class="form-group" style="grid-column:span 2"><label for="col-logradouro">Rua</label><input type="text" id="col-logradouro"></div>
+        <div class="form-group"><label for="col-numero">Número</label><input type="text" id="col-numero"></div>
+        <div class="form-group"><label for="col-bairro">Bairro</label><input type="text" id="col-bairro"></div>
+        <div class="form-group"><label for="col-cidade">Cidade</label><input type="text" id="col-cidade"></div>
+        <div class="form-group"><label for="col-uf">UF</label><input type="text" id="col-uf"></div>
+      </div>
+      <div class="form-group"><label for="col-observacoes">Observações</label><textarea id="col-observacoes" rows="2"></textarea></div>
+    </details>
+
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('modal-colaborador')">Cancelar</button>
       <button type="button" class="btn btn-primary" id="btn-salvar-colaborador" onclick="salvarColaborador()">Salvar</button>
@@ -2282,8 +2600,12 @@
         <input type="number" step="0.01" id="est-prod-preco" value="0">
       </div>
     </div>
-    <div class="section-title" style="margin-top:8px">Dados da embalagem</div>
-    <div class="form-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));gap:10px">
+    <div class="section-title" style="margin-top:8px">Dados da embalagem <span style="font-size:11px;font-weight:400;color:var(--muted);text-transform:none;letter-spacing:0">— caixa fechada, usada na cotação do frete</span></div>
+    <div class="form-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));gap:10px">
+      <div class="form-group" style="min-width:0">
+        <label>Unid. por caixa</label>
+        <input type="number" step="1" min="0" id="est-prod-emb-qtd" placeholder="0" value="0" style="width:100%;min-width:0;padding:10px 8px">
+      </div>
       <div class="form-group" style="min-width:0">
         <label>Comp. (cm)</label>
         <input type="number" step="0.01" id="est-prod-emb-comp" placeholder="0" value="0" style="width:100%;min-width:0;padding:10px 8px">
@@ -2297,7 +2619,7 @@
         <input type="number" step="0.01" id="est-prod-emb-alt" placeholder="0" value="0" style="width:100%;min-width:0;padding:10px 8px">
       </div>
       <div class="form-group" style="min-width:0">
-        <label>Peso (kg)</label>
+        <label>Peso cx (kg)</label>
         <input type="number" step="0.01" id="est-prod-emb-peso" placeholder="0" value="0" style="width:100%;min-width:0;padding:10px 8px">
       </div>
     </div>
@@ -2455,6 +2777,36 @@
     </div>
   </div>
 </div>
+<div class="modal-overlay" id="modal-rel-abertos">
+  <div class="modal" style="max-width:1100px;width:96vw">
+    <div class="modal-title">📊 Relatório de pedidos em aberto</div>
+    <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;margin-bottom:12px">
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Status que entram</div>
+        <div id="rel-ab-status" style="display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;max-width:560px"></div>
+      </div>
+      <div id="rel-ab-vend-wrap">
+        <label for="rel-ab-vendedor" style="font-size:12px;color:var(--muted)">Vendedor</label>
+        <select id="rel-ab-vendedor" style="min-width:170px"><option value="">Todos</option></select>
+      </div>
+      <div>
+        <label for="rel-ab-prazo" style="font-size:12px;color:var(--muted)">Prazo até</label>
+        <input type="date" id="rel-ab-prazo" title="Deixe vazio para todos os prazos">
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;font-size:13px">
+        <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="rel-ab-itens" checked onchange="_relAbRender()"> Itens de cada pedido</label>
+        <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="rel-ab-produto" checked onchange="_relAbRender()"> Resumo por produto</label>
+      </div>
+      <div style="display:flex;gap:8px;margin-left:auto">
+        <button class="btn btn-primary" onclick="gerarRelatorioAbertos()">↻ Gerar</button>
+        <button class="btn btn-secondary" onclick="imprimirRelatorioAbertos()">🖨️ Imprimir / PDF</button>
+        <button class="btn btn-secondary" onclick="closeModal('modal-rel-abertos')">Fechar</button>
+      </div>
+    </div>
+    <div id="rel-ab-preview" style="background:#fff;color:#111;border-radius:10px;padding:18px;max-height:65vh;overflow:auto"></div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="modal-importar-pedido">
   <div class="modal" style="max-width:680px;width:95vw">
     <div class="modal-title">Importar Pedido por Arquivo</div>
@@ -2501,6 +2853,10 @@
       <div class="form-group" style="grid-column:1/-1">
         <label>Observações</label>
         <input type="text" id="ped-obs">
+      </div>
+      <div class="form-group" style="grid-column:1/-1">
+        <label for="ped-info-prod" style="color:var(--accent)">📌 Informações para a produção <span style="text-transform:none;letter-spacing:normal;font-weight:400;color:var(--muted)">— saem em destaque (negrito) na ficha de produção</span></label>
+        <textarea id="ped-info-prod" rows="3" placeholder="Ex.: copo degradê branco em cima e dourado embaixo · impressão preta · conferir arte antes de rodar" style="width:100%;resize:vertical;font-weight:600"></textarea>
       </div>
       <div class="form-group" style="grid-column:1/-1">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;letter-spacing:normal;font-size:14px;color:var(--text)">
@@ -2595,6 +2951,10 @@
         <label>Observações</label>
         <input type="text" id="cli-obs">
       </div>
+      <div class="form-group" style="grid-column:1/-1">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px"><input type="checkbox" id="cli-estoque-programado" style="width:18px;height:18px"> 📦 Cliente com estoque programado</label>
+        <div style="font-size:11px;color:var(--muted)">Marque só para os clientes em que produzimos e deixamos estoque guardado. Só eles aparecem em “Estoque dos meus clientes” no portal do vendedor.</div>
+      </div>
     </div>
 
     <div class="modal-footer">
@@ -2605,13 +2965,100 @@
 </div>
 
 <!-- MODAL DETALHE PEDIDO -->
+<div class="modal-overlay" id="modal-prog-info">
+  <div class="modal" style="max-width:640px;width:95vw">
+    <div class="modal-title" id="modal-prog-info-title">Informações para a produção</div>
+    <input type="hidden" id="pi-pedido-id">
+    <div style="font-family:var(--font-head);font-weight:700;margin-bottom:8px;color:var(--accent)">🏭 Para a produção (sai na ficha impressa)</div>
+    <div class="form-grid">
+      <div class="form-group" style="display:none"><label for="pi-cor">Cor da impressão</label>
+        <input id="pi-cor" list="pi-cores" placeholder="Branco, Preto, Colorido...">
+        <datalist id="pi-cores"><option value="Branco"><option value="Preto"><option value="Colorido"><option value="Vermelho"><option value="Azul"><option value="Dourado"></datalist></div>
+      <div class="form-group" style="display:none"><label for="pi-marca">Marca do copo</label>
+        <input id="pi-marca" list="pi-marcas" placeholder="ALTACOPOS, TOTALPLAST...">
+        <datalist id="pi-marcas"><option value="ALTACOPOS"><option value="TOTALPLAST"><option value="RIOPLASTIC"><option value="CRISTALCOPOS"><option value="COPAZA"></datalist></div>
+      <div class="form-group"><label for="pi-arte-modo">Arte</label>
+        <select id="pi-arte-modo" onchange="document.getElementById('pi-arte-ref-wrap').style.display=this.value==='igual'?'':'none'">
+          <option value="">—</option><option value="nova">Arte nova (anexada)</option><option value="igual">Igual a um pedido anterior</option><option value="sem">Sem impressão</option>
+        </select></div>
+      <div class="form-group" id="pi-arte-ref-wrap" style="display:none"><label for="pi-arte-ref">Igual ao pedido nº</label><input id="pi-arte-ref" placeholder="ex.: 15301"></div>
+    </div>
+    <div class="form-group"><label for="pi-obs">Observação para a produção</label>
+      <textarea id="pi-obs" rows="4" placeholder="ex.: logo de um lado, QR code do outro, como de costume"></textarea>
+      <div id="pi-obs-origem" style="display:none;font-size:11.5px;color:var(--muted);margin:4px 0 10px">📝 Veio da observação do pedido importado — apague o que não é da produção (pagamento, frete...) e complete se precisar. É este texto que sai na ficha.</div></div>
+    <div id="pi-pag-bloco" style="display:none;border-top:1px solid var(--border);margin-top:10px;padding-top:12px">
+      <div style="font-family:var(--font-head);font-weight:700;margin-bottom:8px;color:#3b82f6">💰 Pagamento <span style="font-size:12px;font-weight:400;color:var(--muted)">— só comercial e gestor veem, não sai na ficha</span></div>
+      <div class="form-grid">
+        <div class="form-group"><label for="pi-pag-cond">Condição</label>
+          <select id="pi-pag-cond"><option value="">—</option><option value="a_vista">À vista</option><option value="entrada_restante">Entrada + restante na saída</option><option value="a_prazo">A prazo</option><option value="pago_total">Pago total</option><option value="outro">Outro</option></select></div>
+        <div class="form-group"><label for="pi-pag-valor">Valor pago (R$)</label><input id="pi-pag-valor" type="number" min="0" step="0.01"></div>
+        <div class="form-group"><label for="pi-pag-data">Data do pagamento</label><input id="pi-pag-data" type="date"></div>
+      </div>
+      <div class="form-group"><label for="pi-pag-obs">Observação do pagamento</label><input id="pi-pag-obs" placeholder="ex.: restante na saída do material com o frete; meia nota"></div>
+    </div>
+    <div id="pi-prio-bloco" style="border-top:1px solid var(--border);margin-top:10px;padding-top:12px">
+      <div style="font-family:var(--font-head);font-weight:700;margin-bottom:8px;color:#a78bfa">🟣 Prioridade</div>
+      <div id="pi-prio-status" style="font-size:13px;margin-bottom:8px"></div>
+      <label class="flex gap-2 items-center" style="font-size:14px;font-weight:600;cursor:pointer" id="pi-prio-ck-wrap">
+        <input type="checkbox" id="pi-prio-ck" style="width:18px;height:18px" onchange="document.getElementById('pi-prio-motivo-wrap').style.display=this.checked?'':'none'"> <span id="pi-prio-ck-txt">Pedir prioridade para este pedido</span>
+      </label>
+      <div class="form-group" id="pi-prio-motivo-wrap" style="display:none;margin-top:8px"><label for="pi-prio-motivo">Motivo (obrigatório)</label>
+        <textarea id="pi-prio-motivo" rows="2" placeholder="ex.: cliente tem evento no sábado, pagou entrada à vista"></textarea>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px" id="pi-prio-ajuda">Vai para aprovação do gestor. Enquanto não for aprovado, o pedido segue na fila normal (pelo prazo).</div></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal('modal-prog-info')">Cancelar</button>
+      <button class="btn btn-primary" onclick="salvarProgInfo()">💾 Salvar</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="modal-prog-pular">
+  <div class="modal" style="max-width:460px;width:95vw">
+    <div class="modal-title" id="modal-prog-pular-title">Pular pedido hoje</div>
+    <input type="hidden" id="pp-pedido-id">
+    <div class="form-group"><label for="pp-motivo">Por que este pedido não vai ser produzido hoje?</label>
+      <input id="pp-motivo" list="pp-motivos" placeholder="ex.: faltou copo, máquina com outra cor">
+      <datalist id="pp-motivos"><option value="Faltou copo no estoque"><option value="Máquina com outra cor de tinta"><option value="Aguardando arte / confirmação do vendedor"><option value="Máquina parada"><option value="Falta de operador"></datalist></div>
+    <div style="font-size:12px;color:var(--muted)">O pedido vai para o fim da fila de hoje e volta na próxima programação. Fica registrado quem pulou e o motivo.</div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal('modal-prog-pular')">Cancelar</button>
+      <button class="btn btn-primary" onclick="confirmarPuloProg()">Pular hoje</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="modal-ped-detalhe">
   <div class="modal" style="max-width:700px;width:95vw">
     <div class="modal-title" id="modal-ped-det-title">Pedido</div>
     <div id="modal-ped-det-content"></div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('modal-ped-detalhe')">Fechar</button>
+      <button class="btn btn-secondary" id="btn-ped-ja-entregue" style="display:none;margin-right:auto" title="Gestor: pedido que já saiu por fora do sistema">✓ Marcar como entregue</button>
+      <button class="btn btn-secondary" id="btn-ped-estoque-cli" style="display:none" title="Guardar o pedido pronto no estoque do cliente (o vendedor entrega depois, em partes)">🏷️ Guardar no estoque do cliente</button>
       <button class="btn btn-primary" id="btn-imprimir-pedido-modal">🖨️ Imprimir Pedido</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL FICHA DE EPI (padrão da empresa) -->
+<div class="modal-overlay" id="modal-epi-ficha">
+  <div class="modal" style="max-width:520px;width:95vw">
+    <div class="modal-title">📄 Ficha de controle de EPI</div>
+    <div class="form-group">
+      <label style="display:flex;gap:8px;align-items:center;cursor:pointer;font-weight:600"><input type="radio" name="epi-ficha-modo" value="branco" checked onchange="_epiFichaModo()"> Só a ficha (em branco, para preencher à mão)</label>
+      <label style="display:flex;gap:8px;align-items:center;cursor:pointer;font-weight:600;margin-top:8px"><input type="radio" name="epi-ficha-modo" value="preenchida" onchange="_epiFichaModo()"> Preenchida com os dados do funcionário</label>
+    </div>
+    <div id="epi-ficha-preenchida" style="display:none">
+      <div class="form-group"><label for="epi-ficha-col">Funcionário</label><select id="epi-ficha-col"></select></div>
+      <div class="form-group"><label for="epi-ficha-funcao">Função</label><input id="epi-ficha-funcao" placeholder="Função que sai na ficha"></div>
+      <label style="display:flex;gap:8px;align-items:center;cursor:pointer;font-size:14px"><input type="checkbox" id="epi-ficha-entregas" checked> Incluir os EPIs já entregues a ele (tipo, CA, quantidade e datas)</label>
+    </div>
+    <div class="form-group" style="margin-top:12px"><label for="epi-ficha-empresa">Empresa (cabeçalho da ficha)</label><input id="epi-ficha-empresa"></div>
+    <div class="form-group"><label for="epi-ficha-linhas">Linhas da tabela <span style="font-weight:400;color:var(--muted);font-size:12px">(18 enche uma folha; os EPIs já entregues ocupam as primeiras)</span></label><input id="epi-ficha-linhas" type="number" min="5" max="80" value="18" style="max-width:110px"></div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal('modal-epi-ficha')">Cancelar</button>
+      <button class="btn btn-primary" onclick="imprimirFichaEPI()">🖨️ Imprimir ficha</button>
     </div>
   </div>
 </div>
@@ -2643,6 +3090,10 @@
         <label>Descrição</label>
         <input type="text" id="epi-descricao" placeholder="Detalhes opcionais">
       </div>
+      <div class="form-group">
+        <label for="epi-ca">Nº do CA (Certificado de Aprovação)</label>
+        <input type="text" id="epi-ca" placeholder="Ex: 12345 — sai na ficha de EPI">
+      </div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('modal-epi')">Cancelar</button>
@@ -2653,7 +3104,7 @@
 
 <!-- MODAL ENTREGA EPI -->
 <div class="modal-overlay" id="modal-entrega-epi">
-  <div class="modal" style="max-width:560px">
+  <div class="modal" style="max-width:720px;width:96vw">
     <div class="modal-title">Registrar Entrega de EPI</div>
     <div class="form-grid">
       <div class="form-group" style="grid-column:1/-1">
@@ -2661,20 +3112,28 @@
         <select id="entrega-colaborador" onchange="sugerirEPIs()"></select>
       </div>
       <div class="form-group" style="grid-column:1/-1">
-        <label>EPI</label>
-        <select id="entrega-epi"></select>
+        <div class="flex items-center" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <label style="margin:0">EPIs entregues <span id="entrega-epis-contador" style="font-weight:400;color:var(--muted);font-size:12px"></span></label>
+          <div class="flex gap-2">
+            <button type="button" class="btn btn-sm btn-secondary" data-cor="azul" onclick="_entregaMarcarFuncao(true)">★ Marcar os da função</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-cor="cinza" onclick="_entregaLimpar()">Limpar</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin:4px 0 6px">Na entrega inicial os EPIs da função já vêm marcados. Marque outros se precisar.</div>
+        <input type="text" id="entrega-epi-busca" placeholder="🔍 Buscar EPI..." oninput="_entregaFiltrar()" style="margin-bottom:6px">
+        <div id="entrega-epis-lista" style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:4px 8px"></div>
       </div>
       <div class="form-group">
         <label>Data de Entrega</label>
         <input type="date" id="entrega-data">
       </div>
       <div class="form-group">
-        <label>Validade / Próxima Troca</label>
+        <label>Validade / Próxima troca <span style="font-weight:400;color:var(--muted);font-size:11px">(vale para todos)</span></label>
         <input type="date" id="entrega-validade">
       </div>
       <div class="form-group">
         <label>Motivo</label>
-        <select id="entrega-motivo">
+        <select id="entrega-motivo" onchange="_entregaMotivoMudou()">
           <option value="Entrega inicial">Entrega inicial</option>
           <option value="Troca periódica">Troca periódica</option>
           <option value="Substituição por dano">Substituição por dano</option>
@@ -2697,6 +3156,7 @@
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('modal-entrega-epi')">Cancelar</button>
+      <button class="btn btn-secondary" data-cor="azul" onclick="salvarEntrega(true)">Registrar e imprimir ficha</button>
       <button class="btn btn-primary" onclick="salvarEntrega()">Registrar</button>
     </div>
   </div>
@@ -2771,7 +3231,19 @@
           <option value="producao">🏭 Produção</option>
           <option value="comercial">🏢 Comercial</option>
           <option value="estoque">📦 Estoque</option>
+          <option value="expedicao">🚚 Expedição</option>
         </select>
+      </div>
+      <div class="form-group" style="grid-column: 1 / -1">
+        <label>Nome do vendedor na importação de pedidos <span style="color:var(--muted);font-weight:400">(opcional)</span></label>
+        <textarea id="user-vendedor-nomes" rows="2" placeholder="Como o nome aparece no campo Vendedor do PDF — um por linha" style="resize:vertical"></textarea>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px">Para perfil Comercial (ou marcado “Também é vendedor”) o nome completo acima já é reconhecido. Use este campo para outras grafias (ex.: “JOAO S.”). Maiúsculas e acentos não importam.</div>
+      </div>
+      <div class="form-group" style="grid-column: 1 / -1">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;text-transform:none;letter-spacing:normal;font-size:14px;color:var(--text)">
+          <input type="checkbox" id="user-tambem-vendedor" style="width:auto"> 🧾 Também é vendedor
+        </label>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px">Para quem não é do perfil Comercial mas também vende (ex.: Gestor). Os pedidos com o nome dele são vinculados a ele, ganha o botão “🧾 Meus Pedidos” (portal do vendedor) e aparece nas listas de vendedores. O perfil e as permissões continuam os mesmos.</div>
       </div>
       <div class="form-group" id="user-password-container">
         <label>Senha de Acesso</label>
@@ -2788,6 +3260,23 @@
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeModal('modal-usuario')">Cancelar</button>
       <button class="btn btn-primary" onclick="salvarUsuario()">Salvar</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL PEDIDOS SEM VENDEDOR VINCULADO -->
+<div class="modal-overlay" id="modal-sem-vendedor">
+  <div class="modal" style="max-width: 900px">
+    <div class="modal-title">🧾 Pedidos sem vendedor vinculado</div>
+    <div style="font-size:13px;color:var(--muted);margin-bottom:12px">O nome que veio no pedido não corresponde a nenhum usuário. Escolha o vendedor. Com “lembrar nome”, as próximas importações com esse nome já vão direto para ele.</div>
+    <div class="table-wrap" style="max-height:60vh;overflow:auto">
+      <table>
+        <thead><tr><th>Pedido</th><th>Cliente</th><th>Nome no pedido</th><th>Vendedor</th><th></th></tr></thead>
+        <tbody id="sem-vendedor-tbody"></tbody>
+      </table>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal('modal-sem-vendedor')">Fechar</button>
     </div>
   </div>
 </div>
@@ -2999,7 +3488,11 @@
   </div>
 </div>
 
-<script src="js/app.js?v=20260902-bloqueio-separacao"></script>
+<script src="js/cotacao.js?v=20261117-cubado2"></script>
+<script src="js/estoque-cliente.js?v=20261126-estcli6"></script>
+<script src="js/app.js?v=20261201-rel1"></script>
+<script src="js/sac.js?v=20261127-sac13"></script>
+<script src="js/autorefresh.js?v=20261126b"></script>
 <script>
 function toggleSidebar() {
   const sb = document.querySelector('.sidebar');
@@ -3051,5 +3544,6 @@ document.addEventListener('click', function() {
   if (menu) menu.classList.remove('show');
 });
 </script>
+<script src="js/botoes.js?v=20261109c"></script>
 </body>
 </html>

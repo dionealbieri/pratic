@@ -2,8 +2,11 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
 from pydantic import BaseModel
 from typing import Optional, List
 from database import get_conn
-from auth_utils import get_current_user
-from rotas.producao import _reverter_estoque_producao
+import database as _database
+from fastapi.responses import FileResponse
+from auth_utils import get_current_user, eh_vendedor, vendedor_dono
+from rotas.producao import _reverter_estoque_producao, _registrar_estorno, _efeito_mov
+from vendedores import vincular_pedido, vincular_pedidos_sem_vendedor, separar_nomes, juntar_nomes
 import httpx
 import os, re, tempfile, datetime
 from html.parser import HTMLParser
@@ -24,6 +27,103 @@ def verificar_permissao(modulo: str, acao: str, current_user: dict) -> bool:
         conn.close()
 
 
+def exigir_permissao(modulo: str, acao: str, current_user: dict):
+    if not verificar_permissao(modulo, acao, current_user):
+        raise HTTPException(403, "Você não tem permissão para esta ação. Fale com o Gestor (Controle de Acesso).")
+
+
+def exigir_gestor(current_user: dict):
+    if current_user.get("role") != "gestor":
+        raise HTTPException(403, "Acesso restrito ao perfil de Gestor.")
+
+
+# ─── FLUXO PÓS-PRODUÇÃO ──────────────────────────────────────────────────────
+# produzido ──(vendedor)──> aguardando_nf ──(expedição: NF)──> enviado ──> entregue (futuro)
+#           └─(vendedor)──> aguardando_retirada ──(expedição: NF)──> retirado
+STATUS_LIBERADOS = ("aguardando_nf", "aguardando_retirada")
+STATUS_CONCLUIDOS = ("enviado", "retirado", "entregue")
+STATUS_POS_PRODUCAO = ("produzido",) + STATUS_LIBERADOS + STATUS_CONCLUIDOS
+STATUS_VALIDOS_PEDIDO = ["aberto", "em_producao"] + list(STATUS_POS_PRODUCAO) + ["em_estoque"]
+# em_estoque: pedido produzido para ficar no estoque do cliente (não vai para vendedor/Expedição)
+
+
+def _nome_usuario(current_user: dict) -> str:
+    return current_user.get("nome") or current_user.get("username") or "sistema"
+
+
+def _marcar_usuario_hist(conn, pedido_id: int, current_user: dict):
+    """Grava quem fez a última mudança de status (o gatilho do banco cria a linha)."""
+    conn.execute("""UPDATE pedidos_status_hist SET usuario = ?
+                    WHERE id = (SELECT MAX(id) FROM pedidos_status_hist WHERE pedido_id = ?)
+                      AND usuario IS NULL""", (_nome_usuario(current_user), pedido_id))
+
+
+def _revenda_pendente(conn, pedido_id: int) -> int:
+    return conn.execute("""
+        SELECT COUNT(*) FROM pedidos_itens i
+        LEFT JOIN estoque_produtos ep ON i.produto_id = ep.id
+        LEFT JOIN estoque_categorias ec ON ep.categoria_id = ec.id
+        WHERE i.pedido_id = ? AND ec.tipo = 'revenda'
+          AND (i.status IS NULL OR i.status != 'entregue')
+    """, (pedido_id,)).fetchone()[0]
+
+
+# Item com embalagem definida: tem caixas lançadas à mão OU o produto tem no cadastro
+# medidas + peso da caixa e unidades por caixa (ou o item já está em caixas).
+SQL_ITEM_COM_EMBALAGEM = """(
+    EXISTS (SELECT 1 FROM pedidos_volumes v WHERE v.pedido_item_id = i.id)
+    OR EXISTS (SELECT 1 FROM pedidos_volume_itens vi WHERE vi.pedido_item_id = i.id)
+    OR EXISTS (SELECT 1 FROM estoque_produtos ep2 WHERE ep2.id = i.produto_id
+               AND COALESCE(ep2.embalagem_comprimento,0) > 0 AND COALESCE(ep2.embalagem_largura,0) > 0
+               AND COALESCE(ep2.embalagem_altura,0) > 0 AND COALESCE(ep2.embalagem_peso,0) > 0
+               AND (COALESCE(ep2.embalagem_qtd,0) > 0 OR LOWER(COALESCE(i.unidade,'')) LIKE 'cx%'
+                    OR LOWER(COALESCE(i.unidade,'')) LIKE 'caixa%')))"""
+
+
+def _sql_embalagem_pendente(alias_pedido: str = "p") -> str:
+    return f"""(SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = {alias_pedido}.id
+                AND NOT {SQL_ITEM_COM_EMBALAGEM})"""
+
+
+def _sql_revenda_pendente(alias_pedido: str = "p") -> str:
+    return f"""(SELECT COUNT(*) FROM pedidos_itens i
+                LEFT JOIN estoque_produtos ep ON i.produto_id = ep.id
+                LEFT JOIN estoque_categorias ec ON ep.categoria_id = ec.id
+                WHERE i.pedido_id = {alias_pedido}.id AND ec.tipo = 'revenda'
+                  AND (i.status IS NULL OR i.status != 'entregue'))"""
+
+
+def _embalagem_pendente(conn, pedido_id: int) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = ? AND NOT {SQL_ITEM_COM_EMBALAGEM}",
+                        (pedido_id,)).fetchone()[0]
+
+
+def _vendedor_desde(conn) -> str:
+    """Data de corte (AAAA-MM-DD) configurada pelo Gestor: pedidos lançados antes
+    dela não aparecem no portal do vendedor nem no aviso 'sem vendedor'."""
+    row = conn.execute("SELECT valor FROM configuracoes WHERE chave='vendedor_mostrar_desde'").fetchone()
+    v = (row["valor"] if row else "") or ""
+    v = v.strip()[:10]
+    return v if len(v) == 10 else ""
+
+
+# Cliente novo = este é o PRIMEIRO pedido do cliente no sistema (entregas do estoque do
+# cliente não contam). O selo aparece só nesse pedido; do segundo em diante, não.
+def _sql_cliente_novo(a: str = "p") -> str:
+    return f"""(CASE WHEN COALESCE({a}.origem_estoque_cliente,0) = 0 AND NOT EXISTS (
+        SELECT 1 FROM pedidos px WHERE px.cliente_id = {a}.cliente_id AND px.id != {a}.id
+          AND COALESCE(px.origem_estoque_cliente,0) = 0
+          AND (COALESCE(px.created_at,'') < COALESCE({a}.created_at,'')
+               OR (COALESCE(px.created_at,'') = COALESCE({a}.created_at,'') AND px.id < {a}.id))
+    ) THEN 1 ELSE 0 END)"""
+
+
+SQL_VALOR_PEDIDO = """(
+    COALESCE((SELECT SUM(COALESCE(it.quantidade,0) * COALESCE(it.valor_unitario,0) - COALESCE(it.desconto,0))
+              FROM pedidos_itens it WHERE it.pedido_id = p.id), 0)
+    + COALESCE(p.acrescimo,0) + COALESCE(p.frete,0) - COALESCE(p.desconto_global,0))"""
+
+
 class ClienteIn(BaseModel):
     cnpj: Optional[str] = None
     razao_social: str
@@ -39,6 +139,8 @@ class ClienteIn(BaseModel):
     cidade: Optional[str] = None
     uf: Optional[str] = None
     observacoes: Optional[str] = None
+    # 1 = cliente com estoque programado (deixamos estoque). None = não mexer.
+    estoque_programado: Optional[int] = None
 
 class ItemPedidoIn(BaseModel):
     id: Optional[int] = None  # id do item já existente (edição): permite atualizar em vez de recriar
@@ -68,6 +170,19 @@ class PedidoIn(BaseModel):
     desconto_global: Optional[float] = None
     parcelas: Optional[List[ParcelaPedidoIn]] = None
     precisa_pintura: Optional[bool] = False
+    arquivo_token: Optional[str] = None     # arquivo original analisado na importação
+    arquivo_nome: Optional[str] = None
+    # Informações para a produção (saem em destaque na ficha). None = não enviado (mantém)
+    info_producao: Optional[str] = None
+
+
+def _gravar_info_producao(cur, pedido_id: int, texto: Optional[str], current_user: dict):
+    if texto is None:
+        return
+    texto = (texto or "").strip()[:2000] or None
+    cur.execute("""UPDATE pedidos SET info_observacao=?, info_atualizado_por=?,
+                   info_atualizado_em=datetime('now','localtime') WHERE id=?""",
+                (texto, current_user.get("nome") or current_user.get("username"), pedido_id))
 
 class StatusItemIn(BaseModel):
     status: str
@@ -416,6 +531,7 @@ def _parse_pedido_sac(texto: str) -> dict:
         i = 0
         while i < len(regiao):
             if _sac_is_int(regiao[i]):
+                codigo_sac = regiao[i].strip()   # 1ª coluna "Produto" = código do produto no SAC
                 desc_parts = []
                 j = i + 1
                 while j < len(regiao) and not _sac_is_unidade(regiao[j]):
@@ -434,7 +550,8 @@ def _parse_pedido_sac(texto: str) -> dict:
                             valores.append(_br_to_float(regiao[i].replace("R$", "")))
                             i += 1
                         if desc:
-                            item = {"descricao": desc[:250], "quantidade": _br_to_float(qtd_raw), "unidade": unidade}
+                            item = {"descricao": desc[:250], "quantidade": _br_to_float(qtd_raw), "unidade": unidade,
+                                    "codigo": codigo_sac}
                             item.update(_sac_valores_item(item["quantidade"], valores))
                             itens.append(item)
                         continue
@@ -832,8 +949,63 @@ async def importar_clientes(file: UploadFile = File(...)):
     return {"lidos": len(clientes), "inseridos": len(novos), "ja_existentes": ja_existentes, "duplicados_arquivo": dup_arquivo, "amostra": amostra}
 
 
+async def criar_pedido_de_arquivo(conn, caminho: str, nome: str, current_user: dict,
+                                  resolver_item=None, parsed: Optional[dict] = None) -> dict:
+    """Cria cliente + pedido + itens a partir de um PDF (mesma regra da importação em lote).
+    resolver_item(item) -> produto_id | None | "pular": usado pelos Pedidos SAC para já ligar
+    cada item ao produto certo do estoque (de-para) e deixar de fora os terceirizados. Não faz commit."""
+    cur = conn.cursor()
+    if parsed is None:
+        texto = _extract_text_from_file(caminho, nome)
+        parsed = _parse_pedido_sac(texto) if _is_pedido_sac(texto) else _parse_pedido_text(texto)
+    numero = parsed.get("numero_pedido")
+    if not numero:
+        return {"status": "erro", "motivo": "Número do pedido não encontrado", "faltando": parsed.get("faltando", [])}
+    existe = cur.execute("SELECT id FROM pedidos WHERE numero_pedido=?", (str(numero),)).fetchone()
+    if existe:
+        return {"status": "duplicado", "numero_pedido": numero, "pedido_id": existe["id"]}
+
+    cliente_id = await _resolver_cliente_id(parsed, cur)
+    cur.execute("""INSERT INTO pedidos
+        (numero_pedido, cliente_id, prazo_entrega, vendedor, observacoes, status)
+        VALUES (?,?,?,?,?,'aberto')""",
+        (str(numero), cliente_id, parsed.get("prazo_entrega") or datetime.date.today().isoformat(),
+         parsed.get("vendedor"), parsed.get("observacoes")))
+    pedido_id = cur.lastrowid
+    uid_vend = vincular_pedido(conn, pedido_id)
+    vendedor_outro = None
+    if current_user.get("role") == "comercial":
+        if not uid_vend:
+            # Vendedor importando: pedido sem vendedor reconhecido fica com quem importou
+            cur.execute("UPDATE pedidos SET vendedor_usuario_id=? WHERE id=?", (current_user["id"], pedido_id))
+        elif uid_vend != current_user["id"]:
+            vendedor_outro = parsed.get("vendedor")
+    qtd_itens = 0
+    for it in parsed.get("itens", []):
+        prod = resolver_item(it) if resolver_item else None
+        if prod == "pular":
+            continue
+        descricao = it["descricao"]
+        if isinstance(prod, tuple):          # (produto_id, nome limpo do estoque)
+            prod, nome_limpo = prod
+            descricao = nome_limpo or descricao
+        cur.execute("""INSERT INTO pedidos_itens
+            (pedido_id, produto_id, descricao, quantidade, unidade, valor_unitario, desconto, qtd_produzida, status)
+            VALUES (?,?,?,?,?,?,?,0,'aberto')""",
+            (pedido_id, prod, descricao, it["quantidade"], it.get("unidade") or "unidade",
+             it.get("valor_unitario") or 0, it.get("desconto") or 0))
+        qtd_itens += 1
+    try:
+        _vincular_original(conn, pedido_id, caminho, nome, eh_token=False)
+    except Exception:
+        pass
+    return {"status": "criado", "numero_pedido": numero, "pedido_id": pedido_id,
+            "cliente": parsed["cliente"].get("razao_social"), "vendedor_outro": vendedor_outro,
+            "qtd_itens": qtd_itens, "faltando": parsed.get("faltando", [])}
+
+
 @router.post("/importar-arquivos-lote")
-async def importar_pedidos_lote(files: List[UploadFile] = File(...)):
+async def importar_pedidos_lote(files: List[UploadFile] = File(...), current_user: dict = Depends(get_current_user)):
     """Importa vários PDFs de pedido de uma vez: cria cliente+pedido+itens, pula duplicados (por número) e devolve um resumo."""
     if not files:
         raise HTTPException(400, "Selecione ao menos um arquivo")
@@ -852,44 +1024,20 @@ async def importar_pedidos_lote(files: List[UploadFile] = File(...)):
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                     tmp.write(await file.read())
                     tmp_path = tmp.name
-                texto = _extract_text_from_file(tmp_path, nome)
-                parsed = _parse_pedido_sac(texto) if _is_pedido_sac(texto) else _parse_pedido_text(texto)
-
-                numero = parsed.get("numero_pedido")
-                if not numero:
+                r = await criar_pedido_de_arquivo(conn, tmp_path, nome, current_user)
+                r["arquivo"] = nome
+                if r["status"] == "erro":
                     erros += 1
-                    resultados.append({"arquivo": nome, "status": "erro",
-                                       "motivo": "Número do pedido não encontrado",
-                                       "faltando": parsed.get("faltando", [])})
+                    resultados.append(r)
                     continue
-
-                existe = cur.execute("SELECT id FROM pedidos WHERE numero_pedido=?", (str(numero),)).fetchone()
-                if existe:
+                if r["status"] == "duplicado":
                     duplicados += 1
-                    resultados.append({"arquivo": nome, "numero_pedido": numero,
-                                       "status": "duplicado", "pedido_id": existe["id"]})
+                    resultados.append(r)
                     continue
-
-                cliente_id = await _resolver_cliente_id(parsed, cur)
-                cur.execute("""INSERT INTO pedidos
-                    (numero_pedido, cliente_id, prazo_entrega, vendedor, observacoes, status)
-                    VALUES (?,?,?,?,?,'aberto')""",
-                    (str(numero), cliente_id, parsed.get("prazo_entrega") or datetime.date.today().isoformat(),
-                     parsed.get("vendedor"), parsed.get("observacoes")))
-                pedido_id = cur.lastrowid
-                for it in parsed.get("itens", []):
-                    cur.execute("""INSERT INTO pedidos_itens
-                        (pedido_id, produto_id, descricao, quantidade, unidade, valor_unitario, desconto, qtd_produzida, status)
-                        VALUES (?,?,?,?,?,?,?,0,'aberto')""",
-                        (pedido_id, None, it["descricao"], it["quantidade"], it.get("unidade") or "unidade",
-                         it.get("valor_unitario") or 0, it.get("desconto") or 0))
                 conn.commit()
                 criados += 1
-                criados_ids.append(pedido_id)
-                resultados.append({"arquivo": nome, "numero_pedido": numero, "status": "criado",
-                                   "pedido_id": pedido_id, "cliente": parsed["cliente"].get("razao_social"),
-                                   "qtd_itens": len(parsed.get("itens", [])),
-                                   "faltando": parsed.get("faltando", [])})
+                criados_ids.append(r["pedido_id"])
+                resultados.append(r)
             except Exception as e:
                 conn.rollback()
                 erros += 1
@@ -921,6 +1069,62 @@ async def importar_pedidos_lote(files: List[UploadFile] = File(...)):
 @router.post("/importar-arquivo")
 async def importar_pedido_arquivo(file: UploadFile = File(...)):
     return await _processar_arquivo_pedido(file)
+
+# ─── ARQUIVO ORIGINAL DO PEDIDO IMPORTADO ────────────────────────────────────
+# O PDF/planilha importado fica guardado em banco/pedidos_originais. O botão "PDF" abre o original
+# (cópia perfeita do sistema de vendas); só pedidos sem original usam o PDF montado pelo sistema.
+def _pasta_originais() -> str:
+    pasta = os.path.join(os.path.dirname(os.path.abspath(_database.DB_PATH)), "pedidos_originais")
+    os.makedirs(pasta, exist_ok=True)
+    return pasta
+
+
+def _guardar_original_tmp(caminho: str, nome: str) -> str:
+    """Copia o arquivo analisado para a pasta com um nome provisório (token). Ao criar o pedido,
+    o token vira o arquivo definitivo. Provisórios com mais de 2 dias são apagados."""
+    import uuid, shutil, time
+    pasta = _pasta_originais()
+    agora = time.time()
+    for n in os.listdir(pasta):
+        if n.startswith("tmp_"):
+            try:
+                if agora - os.path.getmtime(os.path.join(pasta, n)) > 2 * 86400:
+                    os.remove(os.path.join(pasta, n))
+            except OSError:
+                pass
+    ext = (os.path.splitext(nome or "")[1] or ".pdf").lower()[:8]
+    token = f"tmp_{uuid.uuid4().hex}{ext}"
+    shutil.copyfile(caminho, os.path.join(pasta, token))
+    return token
+
+
+def _vincular_original(conn, pedido_id: int, origem: str, nome: str, eh_token: bool = True):
+    """Grava o original no pedido. origem = token provisório (eh_token) ou caminho de um arquivo."""
+    import shutil
+    pasta = _pasta_originais()
+    if eh_token:
+        origem = os.path.basename(origem or "")
+        if not origem.startswith("tmp_"):
+            return False
+        origem = os.path.join(pasta, origem)
+    if not origem or not os.path.exists(origem):
+        return False
+    ext = (os.path.splitext(origem)[1] or ".pdf").lower()[:8]
+    final = f"pedido_{pedido_id}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}{ext}"
+    antigo = conn.execute("SELECT arquivo_original FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    if eh_token:
+        shutil.move(origem, os.path.join(pasta, final))
+    else:
+        shutil.copyfile(origem, os.path.join(pasta, final))
+    conn.execute("UPDATE pedidos SET arquivo_original=?, arquivo_original_nome=? WHERE id=?",
+                 (final, (nome or final)[:200], pedido_id))
+    if antigo and antigo["arquivo_original"] and antigo["arquivo_original"] != final:
+        try:
+            os.remove(os.path.join(pasta, os.path.basename(antigo["arquivo_original"])))
+        except OSError:
+            pass
+    return True
+
 
 async def _processar_arquivo_pedido(file: UploadFile):
     """Lógica de importação reutilizável — analisa o arquivo e retorna os dados para revisão."""
@@ -969,9 +1173,15 @@ async def _processar_arquivo_pedido(file: UploadFile):
         finally:
             conn.close()
         
+        try:
+            token = _guardar_original_tmp(tmp_path, file.filename)
+        except Exception:
+            token = None
         return {
             "cliente_id": cliente_id,
-            "dados_extraidos": parsed
+            "dados_extraidos": parsed,
+            "arquivo_token": token,
+            "arquivo_nome": file.filename,
         }
     finally:
         try:
@@ -1073,10 +1283,11 @@ def criar_cliente(c: ClienteIn):
     cur = conn.cursor()
     cur.execute("""INSERT INTO pedidos_clientes
         (cnpj, razao_social, nome_fantasia, ie, email, telefone,
-         cep, logradouro, numero, complemento, bairro, cidade, uf, observacoes)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+         cep, logradouro, numero, complemento, bairro, cidade, uf, observacoes, estoque_programado)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (c.cnpj, c.razao_social, c.nome_fantasia, c.ie, c.email, c.telefone,
-         c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf, c.observacoes))
+         c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf, c.observacoes,
+         1 if c.estoque_programado else 0))
     conn.commit()
     id = cur.lastrowid
     conn.close()
@@ -1091,6 +1302,8 @@ def atualizar_cliente(id: int, c: ClienteIn):
         WHERE id=?""",
         (c.cnpj, c.razao_social, c.nome_fantasia, c.ie, c.email, c.telefone,
          c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf, c.observacoes, id))
+    if c.estoque_programado is not None:
+        conn.execute("UPDATE pedidos_clientes SET estoque_programado=? WHERE id=?", (1 if c.estoque_programado else 0, id))
     conn.commit()
     conn.close()
     return {"mensagem": "Cliente atualizado"}
@@ -1105,11 +1318,95 @@ def deletar_cliente(id: int):
 
 # ─── PEDIDOS ──────────────────────────────────────────────────────────────────
 
+def _sql_marca_divergente(a: str) -> str:
+    """Quantos produtos a Produção lançou para o pedido que NÃO estão nele (ex.: lançou
+    ALTACOPO e o pedido é TOTALPLAST). Só enquanto o pedido está na produção: é o
+    momento de confirmar a troca de marca, senão o estoque baixa da marca errada."""
+    return f"""(CASE WHEN COALESCE({a}.status,'aberto') IN ('aberto','em_producao','produzido') THEN (
+        SELECT COUNT(DISTINCT COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id))
+        FROM producao_diaria pd
+        LEFT JOIN producao_diaria_itens pdi ON pdi.producao_diaria_id = pd.id
+        WHERE pd.pedido_numero = {a}.numero_pedido
+          AND COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id) IS NOT NULL
+          AND COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id) NOT IN (
+              SELECT pi2.produto_id FROM pedidos_itens pi2 WHERE pi2.pedido_id = {a}.id AND pi2.produto_id IS NOT NULL)
+    ) ELSE 0 END)"""
+
+
+def _produzido_por_produto(cur, numero_pedido):
+    """Soma o que foi lançado na Produção para este pedido (pelo número), por produto."""
+    rows = cur.execute("""
+        SELECT COALESCE(pdi.produto_estoque_id, p.produto_estoque_id) AS produto_id,
+               SUM(CASE WHEN pdi.id IS NULL THEN p.producao ELSE pdi.quantidade END) AS qtd
+        FROM producao_diaria p
+        LEFT JOIN producao_diaria_itens pdi ON pdi.producao_diaria_id = p.id
+        WHERE p.pedido_numero = ?
+        GROUP BY COALESCE(pdi.produto_estoque_id, p.produto_estoque_id)
+    """, (str(numero_pedido),)).fetchall()
+    return {r["produto_id"]: (r["qtd"] or 0) for r in rows if r["produto_id"]}
+
+
+def _sincronizar_progresso_itens(cur, pedido_id):
+    """Acerta o 'produzido' de cada item (qtd_produzida) pelo HISTÓRICO de produção.
+    O progresso era um contador separado: excluir/editar um lançamento ou avançar o
+    item na Fila não mexia nele (ou punha o total), e o pedido ficava como produzido
+    sem ter sido. Só mexe em pedidos que ainda não saíram da produção.
+    Retorna a lista do que mudou."""
+    ped = cur.execute("SELECT numero_pedido, status FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    if not ped or (ped["status"] or "aberto") not in ("aberto", "em_producao", "produzido"):
+        return []
+    feito = _produzido_por_produto(cur, ped["numero_pedido"])
+    itens = cur.execute("""
+        SELECT i.id, i.produto_id, i.descricao, i.quantidade, i.qtd_produzida, i.status
+        FROM pedidos_itens i
+        LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
+        LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
+        WHERE i.pedido_id = ? AND (ec.tipo IS NULL OR ec.tipo != 'revenda')
+        ORDER BY i.id
+    """, (pedido_id,)).fetchall()
+    mudou = []
+    for it in itens:
+        if not it["produto_id"]:
+            continue
+        qtd = it["quantidade"] or 0
+        disponivel = feito.get(it["produto_id"], 0)
+        novo_q = min(disponivel, qtd)
+        feito[it["produto_id"]] = disponivel - novo_q   # mesmo produto em 2 linhas: distribui na ordem
+        antigo_q = it["qtd_produzida"] or 0
+        st = it["status"] or "aberto"
+        if novo_q >= qtd and qtd > 0:
+            novo_st = "produzido"
+        elif novo_q <= 0:
+            novo_st = "aberto"
+        elif st == "produzido" and antigo_q < qtd:
+            novo_st = "produzido"     # marcado como concluído de propósito com menos (ex.: faltou copo)
+        else:
+            novo_st = "em_producao"
+        if st == "entregue":
+            novo_st = "entregue"
+        if novo_q != antigo_q or novo_st != st:
+            cur.execute("UPDATE pedidos_itens SET qtd_produzida=?, status=? WHERE id=?", (novo_q, novo_st, it["id"]))
+            mudou.append({"item_id": it["id"], "descricao": it["descricao"], "de": antigo_q, "para": novo_q,
+                          "status_de": st, "status_para": novo_st})
+    if mudou:
+        _recalc_status_pedido(cur, pedido_id)
+    return mudou
+
+
+def sincronizar_progresso_por_numero(cur, numero_pedido):
+    """Usado pela Produção depois de editar/excluir um lançamento."""
+    if not numero_pedido:
+        return
+    for r in cur.execute("SELECT id FROM pedidos WHERE numero_pedido=?", (str(numero_pedido),)).fetchall():
+        _sincronizar_progresso_itens(cur, r["id"])
+
+
 def _recalc_status_pedido(cur, pedido_id):
     """Recalcula o status do pedido a partir do progresso real dos itens (qtd_produzida)."""
     # Obter status atual para preservar 'enviado' se for o caso
-    pedido = cur.execute("SELECT status FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    pedido = cur.execute("SELECT * FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
     current_status = pedido["status"] if pedido else "aberto"
+    para_estoque = bool(pedido and "para_estoque_cliente" in pedido.keys() and pedido["para_estoque_cliente"])
 
     counts = cur.execute("""
         SELECT COUNT(*) as total,
@@ -1130,12 +1427,16 @@ def _recalc_status_pedido(cur, pedido_id):
 
     if total == 0:
         novo = 'aberto'
-    elif entregues == total:
+    elif entregues == total and total_prod > 0:
+        # Todos os itens 'entregue' (fluxo antigo). Pedido SÓ de revenda não entra aqui: no item de
+        # revenda, 'entregue' quer dizer SEPARADO — o pedido segue para o vendedor (Produzido).
         novo = 'entregue'
     elif current_status == 'entregue':
         novo = 'entregue'
     elif current_status == 'enviado':
         novo = 'enviado'
+    elif current_status in ('aguardando_nf', 'aguardando_retirada', 'retirado'):
+        novo = current_status
     elif total_prod == 0:
         novo = 'produzido'
     elif produzidos == total_prod:
@@ -1144,12 +1445,77 @@ def _recalc_status_pedido(cur, pedido_id):
         novo = 'em_producao'
     else:
         novo = 'aberto'
+    # Pedido para o estoque do cliente: terminou a produção → entra no estoque do cliente
+    if para_estoque and novo in ('produzido', 'entregue') and current_status not in STATUS_LIBERADOS + STATUS_CONCLUIDOS:
+        novo = 'em_estoque'
     cur.execute("UPDATE pedidos SET status=? WHERE id=?", (novo, pedido_id))
+    if novo == 'em_estoque' and current_status != 'em_estoque':
+        _entrada_estoque_cliente(cur, pedido_id)
+    elif current_status == 'em_estoque' and novo != 'em_estoque':
+        cur.execute("DELETE FROM estoque_cliente_mov WHERE pedido_id=? AND tipo='entrada'", (pedido_id,))
+    _checar_bloqueio_revenda(cur, pedido_id, novo)
     return novo
 
 
+def _entrada_estoque_cliente(cur, pedido_id):
+    """Lança no estoque do cliente o que foi produzido no pedido (itens de produção; revenda fica de fora)."""
+    ped = cur.execute("SELECT cliente_id, numero_pedido, COALESCE(para_estoque_cliente,0) AS pec FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    if not ped:
+        return
+    # para_estoque_cliente = 2: guardado à mão pelo Gestor/Estoque — entra o pedido inteiro (revenda também)
+    manual = ped["pec"] == 2
+    cur.execute("DELETE FROM estoque_cliente_mov WHERE pedido_id=? AND tipo='entrada'", (pedido_id,))
+    itens = cur.execute("""
+        SELECT i.id, i.produto_id, i.descricao, i.quantidade, i.qtd_produzida, i.valor_unitario
+        FROM pedidos_itens i
+        LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
+        LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
+        WHERE i.pedido_id = ? AND (? = 1 OR ec.tipo IS NULL OR ec.tipo != 'revenda')
+    """, (pedido_id, 1 if manual else 0)).fetchall()
+    for it in itens:
+        qtd = float(it["qtd_produzida"] or 0) or float(it["quantidade"] or 0)
+        if qtd <= 0:
+            continue
+        cur.execute("""INSERT INTO estoque_cliente_mov
+                       (cliente_id, produto_id, descricao, tipo, quantidade, valor_unitario, pedido_id, pedido_item_id, usuario, observacao)
+                       VALUES (?, ?, ?, 'entrada', ?, ?, ?, ?, ?, ?)""",
+                    (ped["cliente_id"], it["produto_id"], _desc_estoque(it["descricao"]), qtd,
+                     it["valor_unitario"] or 0, pedido_id, it["id"], "Manual" if manual else "Produção",
+                     f"{'Guardado' if manual else 'Produzido'} no pedido {ped['numero_pedido']}"))
+
+
+def _desc_estoque(d) -> str:
+    return re.sub(r"\s+", " ", str(d or "").strip()).upper() or "(SEM DESCRIÇÃO)"
+
+
+def _checar_bloqueio_revenda(cur, pedido_id, status):
+    """Pedido produzido com revenda ainda por separar ou com item sem embalagem
+    informada fica 'Aguardando separação/embalagem' (o vendedor vê, mas não consegue
+    informar o frete). Quando tudo estiver ok, o pedido é liberado: registra no
+    histórico (vira novidade para o vendedor) e a contagem de dias recomeça."""
+    try:
+        ped = cur.execute("SELECT COALESCE(revenda_bloqueado,0) AS bloq FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    except Exception:
+        return  # banco ainda sem a coluna (migração não rodou)
+    if not ped:
+        return
+    pend = (_revenda_pendente(cur, pedido_id) + _embalagem_pendente(cur, pedido_id)) if status == 'produzido' else 0
+    if status == 'produzido' and pend > 0:
+        if not ped["bloq"]:
+            cur.execute("UPDATE pedidos SET revenda_bloqueado=1 WHERE id=?", (pedido_id,))
+    elif ped["bloq"]:
+        cur.execute("UPDATE pedidos SET revenda_bloqueado=0 WHERE id=?", (pedido_id,))
+        if status == 'produzido':
+            cur.execute("""INSERT INTO pedidos_status_hist (pedido_id, status_anterior, status, usuario)
+                           VALUES (?, 'aguardando_separacao', 'produzido', 'Separação/embalagem')""", (pedido_id,))
+            cur.execute("UPDATE pedidos SET status_desde=datetime('now','localtime') WHERE id=?", (pedido_id,))
+
+
 @router.get("/")
-def listar_pedidos(status: Optional[str] = None, cliente_id: Optional[int] = None):
+def listar_pedidos(status: Optional[str] = None, cliente_id: Optional[int] = None,
+                   current_user: dict = Depends(get_current_user)):
+    # Vendedor (perfil Comercial) só enxerga os pedidos vinculados a ele
+    so_do_vendedor = current_user.get("role") == "comercial"
     conn = get_conn()
     query = """
         SELECT p.*,
@@ -1165,9 +1531,14 @@ def listar_pedidos(status: Optional[str] = None, cliente_id: Optional[int] = Non
                COUNT(CASE WHEN ec.tipo = 'revenda' THEN 1 END) as itens_revenda,
                COUNT(CASE WHEN ec.tipo = 'revenda' AND (i.status IS NULL OR i.status != 'entregue') THEN 1 END) as revenda_pendentes,
                GROUP_CONCAT(DISTINCT pr.marca) as marcas,
-               julianday(p.prazo_entrega) - julianday('now') as dias_restantes
+               julianday(p.prazo_entrega) - julianday('now') as dias_restantes,
+               uv.nome as vendedor_usuario_nome,
+               """ + _sql_cliente_novo('p') + """ as cliente_novo,
+               CASE WHEN p.status = 'produzido' THEN """ + _sql_embalagem_pendente('p') + """ ELSE 0 END as embalagem_pendentes,
+               """ + _sql_marca_divergente('p') + """ as marca_divergente
         FROM pedidos p
         JOIN pedidos_clientes c ON p.cliente_id = c.id
+        LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
         LEFT JOIN pedidos_itens i ON i.pedido_id = p.id
         LEFT JOIN estoque_produtos pr ON pr.id = i.produto_id
         LEFT JOIN estoque_categorias ec ON pr.categoria_id = ec.id
@@ -1181,6 +1552,14 @@ def listar_pedidos(status: Optional[str] = None, cliente_id: Optional[int] = Non
         query += " AND p.cliente_id = ?"
         params.append(cliente_id)
     query += " GROUP BY p.id ORDER BY p.prazo_entrega ASC"
+    if so_do_vendedor:
+        desde = _vendedor_desde(conn)
+        filtro_v = " AND p.vendedor_usuario_id = ? "
+        params.append(current_user["id"])
+        if desde:
+            filtro_v += " AND date(p.created_at) >= ? "
+            params.append(desde)
+        query = query.replace(" GROUP BY p.id ", filtro_v + "GROUP BY p.id ", 1)
     rows = conn.execute(query, params).fetchall()
     conn.close()
     result = []
@@ -1192,7 +1571,7 @@ def listar_pedidos(status: Optional[str] = None, cliente_id: Optional[int] = Non
         entr = d.get("itens_entregues") or 0
         ini_prod = d.get("itens_iniciados") or 0
         stored = d.get("status") or "aberto"
-        if stored in ("enviado", "entregue"):
+        if stored in STATUS_LIBERADOS + STATUS_CONCLUIDOS + ("em_estoque",):
             d["status_efetivo"] = stored
         elif tot > 0 and entr == tot:
             d["status_efetivo"] = "entregue"
@@ -1225,6 +1604,2061 @@ def resync_status_pedidos():
     return {"mensagem": "Status sincronizado", "pedidos": len(ped_ids)}
 
 
+# ─── VENDEDOR DO PEDIDO ──────────────────────────────────────────────────────
+
+class AtribuirVendedorIn(BaseModel):
+    usuario_id: int
+    lembrar_nome: Optional[bool] = True
+
+
+@router.get("/sem-vendedor")
+def pedidos_sem_vendedor(current_user: dict = Depends(get_current_user)):
+    """Pedidos em andamento cujo nome de vendedor não bateu com nenhum usuário."""
+    exigir_gestor(current_user)
+    conn = get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT p.id, p.numero_pedido, p.vendedor, p.status, p.prazo_entrega, p.created_at,
+                   c.razao_social AS cliente_nome
+            FROM pedidos p
+            JOIN pedidos_clientes c ON c.id = p.cliente_id
+            WHERE p.vendedor_usuario_id IS NULL
+              AND COALESCE(p.status, 'aberto') NOT IN ('enviado', 'retirado', 'entregue')
+              AND (? = '' OR date(p.created_at) >= ?)
+            ORDER BY p.created_at DESC, p.id DESC
+        """, (_vendedor_desde(conn), _vendedor_desde(conn))).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@router.put("/{id}/vendedor")
+def atribuir_vendedor(id: int, body: AtribuirVendedorIn, current_user: dict = Depends(get_current_user)):
+    """Gestor atribui o vendedor do pedido. Com lembrar_nome, o nome que veio no
+    pedido passa a ser reconhecido para esse usuário nas próximas importações
+    (e os outros pedidos pendentes com o mesmo nome são vinculados na hora)."""
+    exigir_gestor(current_user)
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT id, numero_pedido, vendedor, vendedor_usuario_id FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        usr = conn.execute("SELECT id, nome, COALESCE(vendedor_nomes,'') AS vendedor_nomes FROM usuarios WHERE id=? AND ativo=1",
+                           (body.usuario_id,)).fetchone()
+        if not usr:
+            raise HTTPException(400, "Usuário não encontrado ou inativo")
+        conn.execute("UPDATE pedidos SET vendedor_usuario_id=? WHERE id=?", (usr["id"], id))
+        outros = 0
+        nome_pdf = (ped["vendedor"] or "").strip()
+        if body.lembrar_nome and nome_pdf:
+            nomes = separar_nomes(usr["vendedor_nomes"]) + [nome_pdf]
+            conn.execute("UPDATE usuarios SET vendedor_nomes=? WHERE id=?", (juntar_nomes(nomes), usr["id"]))
+            outros = vincular_pedidos_sem_vendedor(conn)
+        usuario = current_user.get("nome") or current_user.get("username") or "sistema"
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'atribuir_vendedor', 'pedidos', ?, ?, ?, ?)""",
+                     (usuario, id, f"Vendedor do pedido '{ped['numero_pedido']}' atribuído a {usr['nome']}",
+                      str(ped["vendedor_usuario_id"] or ""), str(usr["id"])))
+        conn.commit()
+        return {"mensagem": f"Pedido vinculado a {usr['nome']}", "outros_vinculados": outros}
+    finally:
+        conn.close()
+
+
+# ─── VENDEDOR: MEUS PEDIDOS / DEFINIR ENVIO ─────────────────────────────────
+
+class DefinirEnvioIn(BaseModel):
+    modo: str  # 'transportadora' | 'retirada' | 'voltar'
+    transportadora: Optional[str] = ""
+    frete: Optional[float] = 0
+    previsao_entrega: Optional[str] = ""
+    retirada_prevista: Optional[str] = ""
+    obs_vendedor: Optional[str] = ""
+    cotacao_numero: Optional[str] = None   # nº da cotação da transportadora
+
+
+class RetiradaIn(BaseModel):
+    nota_fiscal: str
+    data_retirada: Optional[str] = ""
+    volumes: Optional[int] = 0
+    obs: Optional[str] = ""
+
+
+# ─── CADASTRO DE TRANSPORTADORAS ─────────────────────────────────────────────
+
+class TransportadoraIn(BaseModel):
+    nome: str
+    cnpj: Optional[str] = ""
+    telefone: Optional[str] = ""
+    contato: Optional[str] = ""
+    email: Optional[str] = ""
+    site_rastreio: Optional[str] = ""
+    observacoes: Optional[str] = ""
+    ativo: Optional[int] = 1
+
+
+class UnificarTranspIn(BaseModel):
+    para_id: int
+
+
+def _pode_editar_transportadoras(current_user: dict):
+    if current_user.get("role") not in ("gestor", "expedicao"):
+        raise HTTPException(403, "Só o Gestor ou a Expedição podem alterar o cadastro de transportadoras.")
+
+
+@router.get("/transportadoras")
+def listar_transportadoras(ativos: Optional[int] = 0, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        rows = conn.execute(f"""
+            SELECT t.*,
+                   (SELECT COUNT(*) FROM pedidos p WHERE p.transportadora = t.nome COLLATE NOCASE
+                       AND p.status IN ('enviado','entregue')) AS envios,
+                   (SELECT MAX(p.data_despacho) FROM pedidos p WHERE p.transportadora = t.nome COLLATE NOCASE
+                       AND p.status IN ('enviado','entregue')) AS ultimo_envio,
+                   (SELECT COALESCE(SUM(COALESCE(NULLIF(p.frete_pago,0), p.frete, 0)),0) FROM pedidos p
+                     WHERE p.transportadora = t.nome COLLATE NOCASE AND p.status IN ('enviado','entregue')) AS total_frete
+            FROM transportadoras t
+            {"WHERE t.ativo = 1" if ativos else ""}
+            ORDER BY t.ativo DESC, t.nome COLLATE NOCASE
+        """).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@router.post("/transportadoras")
+def criar_transportadora(body: TransportadoraIn, current_user: dict = Depends(get_current_user)):
+    _pode_editar_transportadoras(current_user)
+    nome = " ".join((body.nome or "").split())
+    if not nome:
+        raise HTTPException(400, "Informe o nome da transportadora.")
+    conn = get_conn()
+    try:
+        if conn.execute("SELECT 1 FROM transportadoras WHERE nome = ? COLLATE NOCASE", (nome,)).fetchone():
+            raise HTTPException(400, "Já existe uma transportadora com esse nome.")
+        cur = conn.execute("""INSERT INTO transportadoras (nome, cnpj, telefone, contato, email, site_rastreio, observacoes, ativo)
+                              VALUES (?,?,?,?,?,?,?,?)""",
+                           (nome, (body.cnpj or "").strip(), (body.telefone or "").strip(), (body.contato or "").strip(),
+                            (body.email or "").strip(), (body.site_rastreio or "").strip(), (body.observacoes or "").strip(),
+                            1 if body.ativo is None else int(body.ativo)))
+        conn.commit()
+        return {"id": cur.lastrowid, "mensagem": "Transportadora cadastrada"}
+    finally:
+        conn.close()
+
+
+@router.put("/transportadoras/{tid}")
+def atualizar_transportadora(tid: int, body: TransportadoraIn, current_user: dict = Depends(get_current_user)):
+    """Edita o cadastro. Se o nome mudar, os pedidos com o nome antigo são atualizados junto."""
+    _pode_editar_transportadoras(current_user)
+    nome = " ".join((body.nome or "").split())
+    if not nome:
+        raise HTTPException(400, "Informe o nome da transportadora.")
+    conn = get_conn()
+    try:
+        atual = conn.execute("SELECT * FROM transportadoras WHERE id=?", (tid,)).fetchone()
+        if not atual:
+            raise HTTPException(404, "Transportadora não encontrada")
+        if conn.execute("SELECT 1 FROM transportadoras WHERE nome = ? COLLATE NOCASE AND id != ?", (nome, tid)).fetchone():
+            raise HTTPException(400, "Já existe outra transportadora com esse nome. Use 'Unificar' para juntar as duas.")
+        conn.execute("""UPDATE transportadoras SET nome=?, cnpj=?, telefone=?, contato=?, email=?, site_rastreio=?,
+                        observacoes=?, ativo=? WHERE id=?""",
+                     (nome, (body.cnpj or "").strip(), (body.telefone or "").strip(), (body.contato or "").strip(),
+                      (body.email or "").strip(), (body.site_rastreio or "").strip(), (body.observacoes or "").strip(),
+                      1 if body.ativo is None else int(body.ativo), tid))
+        if atual["nome"] != nome:
+            conn.execute("UPDATE pedidos SET transportadora=? WHERE transportadora = ? COLLATE NOCASE", (nome, atual["nome"]))
+        conn.commit()
+        return {"mensagem": "Transportadora atualizada"}
+    finally:
+        conn.close()
+
+
+@router.post("/transportadoras/{tid}/unificar")
+def unificar_transportadora(tid: int, body: UnificarTranspIn, current_user: dict = Depends(get_current_user)):
+    """Junta duas transportadoras repetidas: os pedidos da 'tid' passam para a 'para_id'
+    e o cadastro 'tid' é removido."""
+    _pode_editar_transportadoras(current_user)
+    if tid == body.para_id:
+        raise HTTPException(400, "Escolha uma transportadora diferente.")
+    conn = get_conn()
+    try:
+        de = conn.execute("SELECT * FROM transportadoras WHERE id=?", (tid,)).fetchone()
+        para = conn.execute("SELECT * FROM transportadoras WHERE id=?", (body.para_id,)).fetchone()
+        if not de or not para:
+            raise HTTPException(404, "Transportadora não encontrada")
+        n = conn.execute("UPDATE pedidos SET transportadora=? WHERE transportadora = ? COLLATE NOCASE",
+                         (para["nome"], de["nome"])).rowcount
+        conn.execute("DELETE FROM transportadoras WHERE id=?", (tid,))
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'unificar_transportadora', 'transportadoras', ?, ?, ?, ?)""",
+                     (_nome_usuario(current_user), body.para_id, f"{n} pedido(s) passaram de '{de['nome']}' para '{para['nome']}'",
+                      de["nome"], para["nome"]))
+        conn.commit()
+        return {"mensagem": f"Unificado: {n} pedido(s) passaram para {para['nome']}"}
+    finally:
+        conn.close()
+
+
+# ─── PRAZOS DAS CORES / ACOMPANHAMENTO / ESTOQUE DOS CLIENTES ────────────────
+
+def _prazos_parados(conn) -> dict:
+    """Dias para o selo ficar amarelo / vermelho (configurável pelo Gestor)."""
+    def ler(chave, padrao):
+        r = conn.execute("SELECT valor FROM configuracoes WHERE chave=?", (chave,)).fetchone()
+        try:
+            v = int(float((r["valor"] if r else "") or padrao))
+            return v if v >= 0 else padrao
+        except (TypeError, ValueError):
+            return padrao
+    amarelo = ler("prazo_amarelo_dias", 2)
+    vermelho = ler("prazo_vermelho_dias", 4)
+    if vermelho < amarelo:
+        vermelho = amarelo
+    return {"amarelo": amarelo, "vermelho": vermelho,
+            "cotacao_vencida": max(1, ler("cotacao_vencida_dias", 3)),
+            "retirada_alerta": max(1, ler("retirada_alerta_dias", 15))}
+
+
+@router.get("/prazos-parados")
+def prazos_parados(current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        return {**_prazos_parados(conn), "mostrar_desde": _vendedor_desde(conn)}
+    finally:
+        conn.close()
+
+
+def _parse_dt(s):
+    if not s:
+        return None
+    try:
+        return datetime.datetime.strptime(str(s)[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        try:
+            return datetime.datetime.strptime(str(s)[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+
+
+@router.get("/acompanhamento")
+def acompanhamento(current_user: dict = Depends(get_current_user)):
+    """Painel do Gestor: onde e com quem os pedidos pós-produção estão parados,
+    valor pronto e não faturado e tempo médio de reação de cada vendedor."""
+    exigir_gestor(current_user)
+    conn = get_conn()
+    try:
+        desde = _vendedor_desde(conn)
+        prazos = _prazos_parados(conn)
+        rows = conn.execute(f"""
+            SELECT p.id, p.numero_pedido, p.status, p.status_desde, p.transportadora, p.retirada_prevista,
+                   p.vendedor, p.vendedor_usuario_id, uv.nome AS vendedor_nome,
+                   c.razao_social AS cliente_nome,
+                   ({_sql_revenda_pendente('p')} + {_sql_embalagem_pendente('p')}) AS bloqueios,
+                   CAST(julianday('now','localtime') - julianday(p.status_desde) AS INTEGER) AS dias_na_etapa,
+                   {SQL_VALOR_PEDIDO} AS valor_total
+            FROM pedidos p
+            JOIN pedidos_clientes c ON c.id = p.cliente_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE p.status IN ('produzido','aguardando_nf','aguardando_retirada')
+              AND (? = '' OR date(p.created_at) >= ?)
+            ORDER BY p.status_desde ASC
+        """, (desde, desde)).fetchall()
+        pedidos = [dict(r) for r in rows]
+        # Produzido com revenda por separar: etapa à parte, com o Estoque
+        for p in pedidos:
+            if p["status"] == "produzido" and p["bloqueios"]:
+                p["status"] = "aguardando_separacao"
+        responsavel = {"aguardando_separacao": "Estoque (separação/embalagem)", "produzido": "Vendedor",
+                       "aguardando_nf": "Expedição", "aguardando_retirada": "Cliente (retirada)"}
+        etapas = {}
+        for st in ("aguardando_separacao", "produzido", "aguardando_nf", "aguardando_retirada"):
+            lst = [p for p in pedidos if p["status"] == st]
+            etapas[st] = {
+                "qtd": len(lst),
+                "valor": round(sum(p["valor_total"] or 0 for p in lst), 2),
+                "mais_antigo_dias": max([p["dias_na_etapa"] or 0 for p in lst], default=0),
+                "atrasados": sum(1 for p in lst if (p["dias_na_etapa"] or 0) >= prazos["vermelho"]),
+                "responsavel": responsavel[st],
+            }
+        for p in pedidos:
+            p["responsavel"] = responsavel[p["status"]]
+
+        # Tempo médio (últimos 30 dias): Produzido → vendedor definir o envio, por vendedor;
+        # e Aguardando NF/retirada → Expedição concluir.
+        hist = conn.execute("""
+            SELECT h.pedido_id, h.status_anterior, h.status, h.em, p.vendedor_usuario_id, uv.nome AS vendedor_nome
+            FROM pedidos_status_hist h
+            JOIN pedidos p ON p.id = h.pedido_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE h.em >= datetime('now','localtime','-60 days')
+            ORDER BY h.pedido_id, h.id
+        """).fetchall()
+        entrou = {}
+        por_vendedor = {}
+        expedicao = []
+        limite = datetime.datetime.now() - datetime.timedelta(days=30)
+        for h in hist:
+            em = _parse_dt(h["em"])
+            if em is None:
+                continue
+            chave = (h["pedido_id"], h["status"])
+            entrou[chave] = em
+            inicio = entrou.get((h["pedido_id"], h["status_anterior"]))
+            if not inicio or em < limite:
+                continue
+            dias = (em - inicio).total_seconds() / 86400
+            if h["status_anterior"] == "produzido" and h["status"] in STATUS_LIBERADOS and h["vendedor_usuario_id"]:
+                v = por_vendedor.setdefault(h["vendedor_usuario_id"], {"vendedor_nome": h["vendedor_nome"], "tempos": []})
+                v["tempos"].append(dias)
+            if h["status_anterior"] in STATUS_LIBERADOS and h["status"] in ("enviado", "retirado"):
+                expedicao.append(dias)
+        aguardando_por_vend = {}
+        for p in pedidos:
+            if p["status"] == "produzido" and p["vendedor_usuario_id"]:
+                a = aguardando_por_vend.setdefault(p["vendedor_usuario_id"], {"vendedor_nome": p["vendedor_nome"], "qtd": 0})
+                a["qtd"] += 1
+        vendedores = []
+        for uid in set(por_vendedor) | set(aguardando_por_vend):
+            t = por_vendedor.get(uid, {}).get("tempos", [])
+            vendedores.append({
+                "vendedor_id": uid,
+                "vendedor_nome": (por_vendedor.get(uid) or aguardando_por_vend.get(uid))["vendedor_nome"],
+                "tempo_medio_dias": round(sum(t) / len(t), 1) if t else None,
+                "liberados_30d": len(t),
+                "aguardando_agora": aguardando_por_vend.get(uid, {}).get("qtd", 0),
+            })
+        vendedores.sort(key=lambda v: (v["tempo_medio_dias"] is None, -(v["tempo_medio_dias"] or 0)))
+        sem_vendedor = conn.execute("""
+            SELECT COUNT(*) FROM pedidos p
+            WHERE p.vendedor_usuario_id IS NULL AND COALESCE(p.status,'aberto') NOT IN ('enviado','retirado','entregue')
+              AND (? = '' OR date(p.created_at) >= ?)
+        """, (desde, desde)).fetchone()[0]
+        return {
+            "prazos": prazos,
+            "mostrar_desde": desde,
+            "etapas": etapas,
+            "valor_nao_faturado": round(sum(e["valor"] for e in etapas.values()), 2),
+            "parados": pedidos[:40],
+            "vendedores": vendedores,
+            "expedicao_tempo_medio_dias": round(sum(expedicao) / len(expedicao), 1) if expedicao else None,
+            "expedicao_concluidos_30d": len(expedicao),
+            "sem_vendedor": sem_vendedor,
+        }
+    finally:
+        conn.close()
+
+
+# ─── ESTOQUE DO CLIENTE (copo personalizado guardado para o cliente) ─────────
+
+class EntregaEstoqueItemIn(BaseModel):
+    produto_id: Optional[int] = None
+    descricao: str
+    quantidade: float
+
+
+class EntregaEstoqueIn(BaseModel):
+    cliente_id: int
+    itens: List[EntregaEstoqueItemIn]
+    observacao: Optional[str] = ""
+
+
+class AjusteEstoqueClienteIn(BaseModel):
+    cliente_id: int
+    produto_id: Optional[int] = None
+    descricao: str
+    quantidade: float          # + entra / - baixa
+    observacao: Optional[str] = ""
+    vendedor_usuario_id: Optional[int] = None   # saldo inicial: vendedor que vai ver este estoque
+
+
+class ParaEstoqueIn(BaseModel):
+    ativo: bool
+
+
+def _pode_mexer_estoque_cliente(current_user: dict) -> bool:
+    if current_user.get("role") == "gestor":
+        return True
+    if current_user.get("role") == "comercial":
+        return False
+    return verificar_permissao("estoque", "movimentar", current_user)
+
+
+def _clientes_do_vendedor(conn, uid: int) -> set:
+    """Clientes que o vendedor vê: os dos pedidos dele + os que o gestor ligou a ele no estoque do cliente."""
+    ids = {r[0] for r in conn.execute(
+        "SELECT DISTINCT cliente_id FROM pedidos WHERE vendedor_usuario_id = ?", (uid,)).fetchall()}
+    try:
+        ids |= {r[0] for r in conn.execute(
+            "SELECT DISTINCT cliente_id FROM estoque_cliente_mov WHERE vendedor_usuario_id = ?", (uid,)).fetchall()}
+        ids |= {r[0] for r in conn.execute(
+            "SELECT cliente_id FROM estoque_cliente_vendedor WHERE vendedor_usuario_id = ?", (uid,)).fetchall()}
+        # cliente passado pelo gestor para outro vendedor sai da lista deste
+        ids -= {r[0] for r in conn.execute(
+            "SELECT cliente_id FROM estoque_cliente_vendedor WHERE vendedor_usuario_id IS NOT NULL AND vendedor_usuario_id <> ?",
+            (uid,)).fetchall()}
+    except Exception:
+        pass
+    return ids
+
+
+def _definir_vendedor_cliente(conn, cliente_id: int, vendedor_id: Optional[int], quem: str):
+    conn.execute("""INSERT INTO estoque_cliente_vendedor (cliente_id, vendedor_usuario_id, alterado_por, alterado_em)
+                    VALUES (?, ?, ?, datetime('now','localtime'))
+                    ON CONFLICT(cliente_id) DO UPDATE SET vendedor_usuario_id=excluded.vendedor_usuario_id,
+                        alterado_por=excluded.alterado_por, alterado_em=excluded.alterado_em""",
+                 (cliente_id, vendedor_id, quem))
+
+
+def _saldos_estoque_cliente(conn, cliente_ids=None) -> list:
+    """Saldo por cliente + produto + descrição, com consumo dos últimos 6 meses e cobertura."""
+    filtro, params = "", []
+    if cliente_ids is not None:
+        if not cliente_ids:
+            return []
+        filtro = f"WHERE m.cliente_id IN ({','.join('?' * len(cliente_ids))})"
+        params = list(cliente_ids)
+    rows = conn.execute(f"""
+        SELECT m.cliente_id, c.razao_social AS cliente_nome, c.nome_fantasia, m.produto_id, m.descricao,
+               ep.nome AS produto_nome, ep.unidade,
+               SUM(m.quantidade) AS saldo,
+               SUM(CASE WHEN m.quantidade > 0 THEN m.quantidade ELSE 0 END) AS total_entradas,
+               SUM(CASE WHEN m.tipo = 'entrega' AND m.created_at >= datetime('now','localtime','-6 months')
+                        THEN -m.quantidade ELSE 0 END) AS saidas_6m,
+               MIN(CASE WHEN m.tipo = 'entrega' AND m.created_at >= datetime('now','localtime','-6 months')
+                        THEN m.created_at END) AS primeira_saida_6m,
+               MAX(CASE WHEN m.tipo = 'entrega' THEN m.created_at END) AS ultima_entrega,
+               MAX(CASE WHEN m.tipo = 'entrada' THEN m.created_at END) AS ultima_entrada,
+               MAX(m.created_at) AS ultimo_mov
+        FROM estoque_cliente_mov m
+        JOIN pedidos_clientes c ON c.id = m.cliente_id
+        LEFT JOIN estoque_produtos ep ON ep.id = m.produto_id
+        {filtro}
+        GROUP BY m.cliente_id, COALESCE(m.produto_id, 0), m.descricao
+        ORDER BY c.razao_social, m.descricao
+    """, params).fetchall()
+    hoje = datetime.datetime.now()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["saldo"] = round(d["saldo"] or 0, 2)
+        dias_hist = 180
+        if d["primeira_saida_6m"]:
+            ini = _parse_dt(d["primeira_saida_6m"])
+            if ini:
+                dias_hist = max(30, min(180, (hoje - ini).days or 1))
+        media_dia = (d["saidas_6m"] or 0) / dias_hist if (d["saidas_6m"] or 0) > 0 else 0
+        d["consumo_mensal"] = round(media_dia * 30, 1)
+        d["cobertura_dias"] = int(d["saldo"] / media_dia) if media_dia > 0 and d["saldo"] > 0 else None
+        ref = _parse_dt(d["ultima_entrega"] or d["ultima_entrada"])
+        d["dias_parado"] = (hoje - ref).days if ref else None
+        if d["saldo"] <= 0:
+            d["situacao"] = "zerado"
+        elif d["cobertura_dias"] is not None and d["cobertura_dias"] <= 30:
+            d["situacao"] = "acabando"
+        elif d["dias_parado"] is not None and d["dias_parado"] >= 60:
+            d["situacao"] = "parado"
+        else:
+            d["situacao"] = "ok"
+        out.append(d)
+    return out
+
+
+@router.get("/estoque-cliente")
+def listar_estoque_cliente(cliente_id: Optional[int] = None, com_zerados: bool = False,
+                           current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        ids = None
+        if current_user.get("role") == "comercial":
+            ids = _clientes_do_vendedor(conn, current_user["id"])
+        if cliente_id:
+            ids = {cliente_id} if ids is None or cliente_id in ids else set()
+        linhas = _saldos_estoque_cliente(conn, ids)
+        if not com_zerados:
+            linhas = [l for l in linhas if l["saldo"] > 0]
+        # Pedidos em produção para o estoque (o que ainda vai entrar)
+        filtro, params = "", []
+        if ids is not None:
+            if not ids:
+                return {"linhas": [], "a_caminho": [], "pode_mexer": False}
+            filtro = f"AND p.cliente_id IN ({','.join('?' * len(ids))})"
+            params = list(ids)
+        a_caminho = [dict(r) for r in conn.execute(f"""
+            SELECT p.id, p.numero_pedido, p.status, p.cliente_id, c.razao_social AS cliente_nome
+            FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
+            WHERE COALESCE(p.para_estoque_cliente,0) = 1 AND p.status IN ('aberto','em_producao') {filtro}
+            ORDER BY p.id
+        """, params).fetchall()]
+        # Vendedor de cada cliente: o ligado à mão no estoque do cliente (saldo inicial) ou o do último pedido
+        cids = {l["cliente_id"] for l in linhas} | {p["cliente_id"] for p in a_caminho}
+        vend_cli = {}
+        if cids:
+            marc = ",".join("?" * len(cids))
+            for r in conn.execute(f"""SELECT cliente_id, vendedor_usuario_id FROM pedidos
+                                      WHERE vendedor_usuario_id IS NOT NULL AND id IN (SELECT MAX(id) FROM pedidos
+                                        WHERE vendedor_usuario_id IS NOT NULL AND cliente_id IN ({marc}) GROUP BY cliente_id)""",
+                                  list(cids)):
+                vend_cli[r["cliente_id"]] = r["vendedor_usuario_id"]
+            for r in conn.execute(f"""SELECT cliente_id, vendedor_usuario_id FROM estoque_cliente_mov
+                                      WHERE vendedor_usuario_id IS NOT NULL AND id IN (SELECT MAX(id) FROM estoque_cliente_mov
+                                        WHERE vendedor_usuario_id IS NOT NULL AND cliente_id IN ({marc}) GROUP BY cliente_id)""",
+                                  list(cids)):
+                vend_cli[r["cliente_id"]] = r["vendedor_usuario_id"]
+            for r in conn.execute(f"""SELECT cliente_id, vendedor_usuario_id FROM estoque_cliente_vendedor
+                                      WHERE cliente_id IN ({marc})""", list(cids)):
+                if r["vendedor_usuario_id"]:
+                    vend_cli[r["cliente_id"]] = r["vendedor_usuario_id"]
+                else:
+                    vend_cli.pop(r["cliente_id"], None)
+        nomes_v = {r["id"]: r["nome"] for r in conn.execute("SELECT id, nome FROM usuarios")}
+        vendedores = {}
+        for cid, uid in vend_cli.items():
+            vendedores[str(cid)] = {"id": uid, "nome": nomes_v.get(uid) or "—"}
+        return {"linhas": linhas, "a_caminho": a_caminho, "pode_mexer": _pode_mexer_estoque_cliente(current_user),
+                "pode_excluir": current_user.get("role") == "gestor",
+                "vendedor_por_cliente": vendedores,
+                "filtro_vendedor": current_user.get("role") != "comercial"}
+    finally:
+        conn.close()
+
+
+@router.get("/estoque-cliente/historico")
+def historico_estoque_cliente(cliente_id: int, descricao: str, produto_id: Optional[int] = None,
+                              current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        if current_user.get("role") == "comercial" and cliente_id not in _clientes_do_vendedor(conn, current_user["id"]):
+            raise HTTPException(403, "Cliente não é seu.")
+        rows = conn.execute("""
+            SELECT m.*, p.numero_pedido, p.status AS pedido_status
+            FROM estoque_cliente_mov m LEFT JOIN pedidos p ON p.id = m.pedido_id
+            WHERE m.cliente_id = ? AND m.descricao = ? AND COALESCE(m.produto_id,0) = COALESCE(?,0)
+            ORDER BY m.id DESC LIMIT 200
+        """, (cliente_id, descricao, produto_id)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _saldo_linha(conn, cliente_id, produto_id, descricao) -> float:
+    return conn.execute("""SELECT COALESCE(SUM(quantidade),0) FROM estoque_cliente_mov
+                           WHERE cliente_id=? AND descricao=? AND COALESCE(produto_id,0)=COALESCE(?,0)""",
+                        (cliente_id, descricao, produto_id)).fetchone()[0]
+
+
+@router.post("/estoque-cliente/entrega")
+def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = Depends(get_current_user)):
+    """Tira do estoque do cliente e cria um pedido de entrega já pronto (status Produzido):
+    segue o fluxo normal — embalagem → vendedor define frete/retirada → Expedição emite NF."""
+    conn = get_conn()
+    try:
+        role = current_user.get("role")
+        if role == "comercial":
+            if body.cliente_id not in _clientes_do_vendedor(conn, current_user["id"]):
+                raise HTTPException(403, "Cliente não é seu.")
+        elif not _pode_mexer_estoque_cliente(current_user):
+            raise HTTPException(403, "Você não tem permissão para movimentar o estoque do cliente.")
+        itens = [i for i in body.itens if (i.quantidade or 0) > 0]
+        if not itens:
+            raise HTTPException(400, "Informe a quantidade de pelo menos um item.")
+        cli = conn.execute("SELECT id, razao_social FROM pedidos_clientes WHERE id=?", (body.cliente_id,)).fetchone()
+        if not cli:
+            raise HTTPException(404, "Cliente não encontrado")
+        for it in itens:
+            saldo = _saldo_linha(conn, body.cliente_id, it.produto_id, it.descricao)
+            if it.quantidade > saldo + 1e-9:
+                raise HTTPException(400, f"Saldo insuficiente de {it.descricao}: tem {saldo:g}, pediu {it.quantidade:g}.")
+        # Vendedor responsável: quem pediu (se vendedor) ou o do último pedido de estoque do cliente
+        if role == "comercial":
+            vend_id, vend_nome = current_user["id"], _nome_usuario(current_user)
+        else:
+            ult = conn.execute("""SELECT p.vendedor_usuario_id, p.vendedor FROM pedidos p
+                                  WHERE p.cliente_id=? AND p.vendedor_usuario_id IS NOT NULL
+                                  ORDER BY COALESCE(p.para_estoque_cliente,0) DESC, p.id DESC LIMIT 1""",
+                               (body.cliente_id,)).fetchone()
+            vend_id = ult["vendedor_usuario_id"] if ult else None
+            vend_nome = (ult["vendedor"] if ult else "") or ""
+        seq = conn.execute("SELECT COUNT(*) FROM pedidos WHERE COALESCE(origem_estoque_cliente,0)=1").fetchone()[0] + 1
+        numero = f"EST-{seq:04d}"
+        while conn.execute("SELECT 1 FROM pedidos WHERE numero_pedido=?", (numero,)).fetchone():
+            seq += 1
+            numero = f"EST-{seq:04d}"
+        usuario = _nome_usuario(current_user)
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO pedidos (numero_pedido, cliente_id, prazo_entrega, vendedor, vendedor_usuario_id,
+                       observacoes, status, origem_estoque_cliente)
+                       VALUES (?, ?, date('now','localtime'), ?, ?, ?, 'produzido', 1)""",
+                    (numero, body.cliente_id, vend_nome, vend_id,
+                     ("Entrega do estoque do cliente. " + (body.observacao or "")).strip()))
+        pid = cur.lastrowid
+        for it in itens:
+            vu = conn.execute("""SELECT valor_unitario FROM estoque_cliente_mov
+                                 WHERE cliente_id=? AND descricao=? AND COALESCE(produto_id,0)=COALESCE(?,0)
+                                   AND tipo='entrada' ORDER BY id DESC LIMIT 1""",
+                              (body.cliente_id, it.descricao, it.produto_id)).fetchone()
+            cur.execute("""INSERT INTO pedidos_itens (pedido_id, produto_id, descricao, quantidade, unidade, status,
+                           qtd_produzida, valor_unitario) VALUES (?, ?, ?, ?, 'un', 'produzido', ?, ?)""",
+                        (pid, it.produto_id, it.descricao, it.quantidade, it.quantidade, (vu[0] if vu else 0) or 0))
+            item_id = cur.lastrowid
+            cur.execute("""INSERT INTO estoque_cliente_mov (cliente_id, produto_id, descricao, tipo, quantidade,
+                           pedido_id, pedido_item_id, usuario, observacao)
+                           VALUES (?, ?, ?, 'entrega', ?, ?, ?, ?, ?)""",
+                        (body.cliente_id, it.produto_id, it.descricao, -it.quantidade, pid, item_id, usuario,
+                         f"Entrega {numero}"))
+        _marcar_usuario_hist(conn, pid, current_user)
+        _checar_bloqueio_revenda(cur, pid, "produzido")
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'entrega_estoque_cliente', 'pedidos', ?, ?, '', '')""",
+                     (usuario, pid, f"Entrega {numero} do estoque de {cli['razao_social']}"))
+        conn.commit()
+        return {"mensagem": f"Entrega {numero} criada. Ela segue para embalagem e frete.", "pedido_id": pid,
+                "numero_pedido": numero}
+    finally:
+        conn.close()
+
+
+@router.post("/estoque-cliente/ajuste")
+def ajustar_estoque_cliente(body: AjusteEstoqueClienteIn, current_user: dict = Depends(get_current_user)):
+    """Baixa ou entrada manual (saldo inicial, perda, entrega feita por fora...)."""
+    if not _pode_mexer_estoque_cliente(current_user):
+        raise HTTPException(403, "Só o Gestor ou o Estoque podem ajustar o estoque do cliente.")
+    if not body.quantidade:
+        raise HTTPException(400, "Informe a quantidade.")
+    if not (body.observacao or "").strip():
+        raise HTTPException(400, "Informe o motivo do ajuste.")
+    conn = get_conn()
+    try:
+        if not conn.execute("SELECT 1 FROM pedidos_clientes WHERE id=?", (body.cliente_id,)).fetchone():
+            raise HTTPException(404, "Cliente não encontrado")
+        desc = _desc_estoque(body.descricao)
+        if body.quantidade < 0:
+            saldo = _saldo_linha(conn, body.cliente_id, body.produto_id, desc)
+            if -body.quantidade > saldo + 1e-9:
+                raise HTTPException(400, f"Saldo insuficiente: tem {saldo:g}.")
+        conn.execute("""INSERT INTO estoque_cliente_mov (cliente_id, produto_id, descricao, tipo, quantidade, usuario, observacao,
+                                                         vendedor_usuario_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (body.cliente_id, body.produto_id, desc, "baixa" if body.quantidade < 0 else "ajuste",
+                      body.quantidade, _nome_usuario(current_user), body.observacao.strip(), body.vendedor_usuario_id))
+        conn.commit()
+        return {"mensagem": "Estoque do cliente atualizado"}
+    finally:
+        conn.close()
+
+
+class ItemSaldoIn(BaseModel):
+    produto_id: Optional[int] = None
+    descricao: str
+    quantidade: float
+
+
+class SaldoLoteIn(BaseModel):
+    cliente_id: int
+    itens: List[ItemSaldoIn]
+    observacao: Optional[str] = ""
+    vendedor_usuario_id: Optional[int] = None
+
+
+@router.post("/estoque-cliente/saldo-lote")
+def saldo_lote_estoque_cliente(body: SaldoLoteIn, current_user: dict = Depends(get_current_user)):
+    """Saldo inicial com vários produtos de uma vez para o mesmo cliente (tudo ou nada)."""
+    if not _pode_mexer_estoque_cliente(current_user):
+        raise HTTPException(403, "Só o Gestor ou o Estoque podem lançar no estoque do cliente.")
+    if not (body.observacao or "").strip():
+        raise HTTPException(400, "Informe o motivo.")
+    itens = [i for i in body.itens if (i.descricao or "").strip() and (i.quantidade or 0) > 0]
+    if not itens:
+        raise HTTPException(400, "Informe pelo menos um produto com quantidade.")
+    conn = get_conn()
+    try:
+        if not conn.execute("SELECT 1 FROM pedidos_clientes WHERE id=?", (body.cliente_id,)).fetchone():
+            raise HTTPException(404, "Cliente não encontrado")
+        usuario = _nome_usuario(current_user)
+        if body.vendedor_usuario_id:
+            _definir_vendedor_cliente(conn, body.cliente_id, body.vendedor_usuario_id, usuario)
+        for i in itens:
+            conn.execute("""INSERT INTO estoque_cliente_mov (cliente_id, produto_id, descricao, tipo, quantidade, usuario,
+                                                             observacao, vendedor_usuario_id)
+                            VALUES (?, ?, ?, 'ajuste', ?, ?, ?, ?)""",
+                         (body.cliente_id, i.produto_id, _desc_estoque(i.descricao), i.quantidade, usuario,
+                          body.observacao.strip(), body.vendedor_usuario_id))
+        conn.commit()
+        total = sum(i.quantidade for i in itens)
+        return {"mensagem": f"{len(itens)} produto(s) lançado(s) · {total:,.0f} un".replace(",", ".")}
+    finally:
+        conn.close()
+
+
+class VendedorClienteIn(BaseModel):
+    cliente_id: int
+    vendedor_usuario_id: Optional[int] = None
+
+
+@router.post("/estoque-cliente/vendedor")
+def trocar_vendedor_estoque_cliente(body: VendedorClienteIn, current_user: dict = Depends(get_current_user)):
+    """Gestor/Estoque: define qual vendedor cuida do estoque deste cliente (quem vê no portal Comercial)."""
+    if not _pode_mexer_estoque_cliente(current_user):
+        raise HTTPException(403, "Sem permissão.")
+    conn = get_conn()
+    try:
+        cli = conn.execute("SELECT razao_social FROM pedidos_clientes WHERE id=?", (body.cliente_id,)).fetchone()
+        if not cli:
+            raise HTTPException(404, "Cliente não encontrado")
+        nome_v = None
+        if body.vendedor_usuario_id:
+            v = conn.execute("SELECT nome FROM usuarios WHERE id=?", (body.vendedor_usuario_id,)).fetchone()
+            if not v:
+                raise HTTPException(404, "Vendedor não encontrado")
+            nome_v = v["nome"]
+        quem = _nome_usuario(current_user)
+        _definir_vendedor_cliente(conn, body.cliente_id, body.vendedor_usuario_id, quem)
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'vendedor_estoque_cliente', 'pedidos_clientes', ?, ?, '', ?)""",
+                     (quem, body.cliente_id, f"Estoque de {cli['razao_social']}: vendedor", nome_v or "sem vendedor"))
+        conn.commit()
+        return {"mensagem": f"Vendedor do estoque de {cli['razao_social']}: {nome_v or 'nenhum'}"}
+    finally:
+        conn.close()
+
+
+@router.get("/estoque-cliente/vendedores")
+def vendedores_estoque_cliente(current_user: dict = Depends(get_current_user)):
+    """Para o saldo inicial: lista de vendedores e o vendedor do último pedido de cada cliente."""
+    if not _pode_mexer_estoque_cliente(current_user):
+        raise HTTPException(403, "Sem permissão.")
+    conn = get_conn()
+    try:
+        vend = [dict(r) for r in conn.execute("""SELECT id, nome FROM usuarios
+                 WHERE ativo = 1 AND (role = 'comercial' OR COALESCE(tambem_vendedor, 0) = 1) ORDER BY nome""")]
+        ult = {r["cliente_id"]: r["vendedor_usuario_id"] for r in conn.execute("""
+                 SELECT cliente_id, vendedor_usuario_id FROM pedidos
+                 WHERE vendedor_usuario_id IS NOT NULL AND id IN (SELECT MAX(id) FROM pedidos
+                   WHERE vendedor_usuario_id IS NOT NULL GROUP BY cliente_id)""")}
+        return {"vendedores": vend, "ultimo_vendedor": ult}
+    finally:
+        conn.close()
+
+
+class ExcluirEstoqueClienteIn(BaseModel):
+    cliente_id: int
+    produto_id: Optional[int] = None
+    descricao: str
+    motivo: str
+
+
+@router.post("/estoque-cliente/excluir")
+def excluir_item_estoque_cliente(body: ExcluirEstoqueClienteIn, current_user: dict = Depends(get_current_user)):
+    """Gestor: tira o item do estoque do cliente (lançado errado, em dobro, já resolvido por fora).
+    Não apaga nada: grava uma saída do saldo inteiro com o motivo — a linha some da lista e o
+    histórico (📜) mostra quem excluiu, quando e por quê."""
+    if current_user.get("role") != "gestor":
+        raise HTTPException(403, "Só o gestor pode excluir item do estoque do cliente.")
+    motivo = (body.motivo or "").strip()
+    if len(motivo) < 3:
+        raise HTTPException(400, "Informe o motivo da exclusão.")
+    conn = get_conn()
+    try:
+        desc = _desc_estoque(body.descricao)
+        saldo = _saldo_linha(conn, body.cliente_id, body.produto_id, desc)
+        if abs(saldo) < 1e-9:
+            raise HTTPException(400, "Este item já está zerado.")
+        usuario = _nome_usuario(current_user)
+        conn.execute("""INSERT INTO estoque_cliente_mov (cliente_id, produto_id, descricao, tipo, quantidade, usuario, observacao)
+                        VALUES (?, ?, ?, 'exclusao', ?, ?, ?)""",
+                     (body.cliente_id, body.produto_id, desc, -saldo, usuario, "Excluído pelo gestor: " + motivo))
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'excluir_estoque_cliente', 'pedidos_clientes', ?, ?, ?, '0')""",
+                     (usuario, body.cliente_id, f"{desc}: {motivo}", f"{saldo:g}"))
+        conn.commit()
+        return {"mensagem": f"Item excluído do estoque do cliente ({saldo:g} un)."}
+    finally:
+        conn.close()
+
+
+@router.put("/{id}/para-estoque")
+def marcar_para_estoque(id: int, body: ParaEstoqueIn, current_user: dict = Depends(get_current_user)):
+    """Marca/desmarca o pedido como produção para o estoque do cliente."""
+    if current_user.get("role") == "comercial" or not (
+            current_user.get("role") == "gestor"
+            or verificar_permissao("producao", "criar", current_user)
+            or verificar_permissao("pedidos", "editar", current_user)):
+        raise HTTPException(403, "Sem permissão para alterar o destino do pedido.")
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT id, status, COALESCE(para_estoque_cliente,0) AS pe, COALESCE(origem_estoque_cliente,0) AS oe FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        if ped["oe"]:
+            raise HTTPException(400, "Este pedido já é uma entrega do estoque do cliente.")
+        if bool(ped["pe"]) == bool(body.ativo):
+            return {"mensagem": "Sem alteração", "status": ped["status"]}
+        if ped["status"] in STATUS_LIBERADOS + STATUS_CONCLUIDOS:
+            raise HTTPException(400, "O pedido já foi liberado para a Expedição — não dá mais para mudar o destino.")
+        if not body.ativo and ped["status"] == "em_estoque":
+            neg = conn.execute("""
+                SELECT m.descricao FROM estoque_cliente_mov m
+                WHERE m.cliente_id = (SELECT cliente_id FROM pedidos WHERE id=?)
+                GROUP BY m.cliente_id, COALESCE(m.produto_id,0), m.descricao
+                HAVING SUM(CASE WHEN m.pedido_id = ? AND m.tipo = 'entrada' THEN 0 ELSE m.quantidade END) < 0
+            """, (id, id)).fetchone()
+            if neg:
+                raise HTTPException(400, f"Parte deste estoque ({neg['descricao']}) já foi entregue — não dá para desmarcar.")
+        cur = conn.cursor()
+        cur.execute("UPDATE pedidos SET para_estoque_cliente=? WHERE id=?", (1 if body.ativo else 0, id))
+        novo = _recalc_status_pedido(cur, id)
+        _marcar_usuario_hist(conn, id, current_user)
+        conn.commit()
+        return {"mensagem": "Pedido marcado para o estoque do cliente" if body.ativo else "Pedido volta para entrega normal",
+                "status": novo}
+    finally:
+        conn.close()
+
+
+def _sem_repetir_novidades(rows):
+    """Um aviso por pedido/etapa (ex.: produzido e depois liberado da separação de revenda)."""
+    vistos, out = set(), []
+    for r in rows:
+        k = (r["pedido_id"], r["status"])
+        if k in vistos:
+            continue
+        vistos.add(k)
+        out.append(dict(r))
+    return out
+
+
+@router.get("/meus")
+def meus_pedidos(current_user: dict = Depends(get_current_user)):
+    """Pedidos do vendedor logado: em andamento + concluídos nos últimos 15 dias,
+    e as novidades (produzido / enviado / retirado) desde o último 'marcar como visto'."""
+    conn = get_conn()
+    try:
+        uid = current_user["id"]
+        desde = _vendedor_desde(conn)
+        rows = conn.execute(f"""
+            SELECT p.id, p.numero_pedido, p.status, p.status_desde, p.prazo_entrega,
+                   p.transportadora, p.frete, p.previsao_entrega, p.retirada_prevista,
+                   p.cotacao_enviada_em, p.cotacao_enviada_por, p.cotacao_numero, p.cliente_id, p.created_at,
+                   COALESCE(p.para_estoque_cliente,0) AS para_estoque_cliente,
+                   {_sql_cliente_novo('p')} AS cliente_novo,
+                   (SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = p.id) AS total_itens,
+                   (SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = p.id AND i.status = 'entregue') AS itens_entregues,
+                   (SELECT COUNT(*) FROM pedidos_itens i LEFT JOIN estoque_produtos ep2 ON ep2.id = i.produto_id
+                      LEFT JOIN estoque_categorias ec2 ON ec2.id = ep2.categoria_id
+                     WHERE i.pedido_id = p.id AND (ec2.tipo IS NULL OR ec2.tipo != 'revenda')
+                       AND (i.qtd_produzida > 0 OR i.status IN ('em_producao','produzido','entregue'))) AS itens_iniciados,
+                   p.obs_vendedor, p.observacoes AS obs_pedido, p.nota_fiscal, p.data_despacho, p.data_entrega, p.envio_definido_em,
+                   COALESCE(p.origem_estoque_cliente,0) AS origem_estoque_cliente,
+                   CASE WHEN p.nf_arquivo IS NOT NULL AND p.nf_arquivo != '' THEN 1 ELSE 0 END AS tem_nf_pdf, p.nf_chave,
+                   CASE WHEN p.arquivo_original IS NOT NULL AND p.arquivo_original != '' THEN 1 ELSE 0 END AS tem_original,
+                   (SELECT COUNT(*) FROM pedidos_artes pa WHERE pa.pedido_id = p.id) AS tem_arte,
+                   c.razao_social AS cliente_nome, c.nome_fantasia,
+                   CAST(julianday('now','localtime') - julianday(p.status_desde) AS INTEGER) AS dias_na_etapa,
+                   julianday(p.prazo_entrega) - julianday('now') AS dias_restantes,
+                   {SQL_VALOR_PEDIDO} AS valor_total,
+                   (SELECT COUNT(*) FROM pedidos_itens i
+                      LEFT JOIN estoque_produtos ep ON i.produto_id = ep.id
+                      LEFT JOIN estoque_categorias ec ON ep.categoria_id = ec.id
+                     WHERE i.pedido_id = p.id AND ec.tipo = 'revenda'
+                       AND (i.status IS NULL OR i.status != 'entregue')) AS revenda_pendentes,
+                   {_sql_embalagem_pendente('p')} AS embalagem_pendentes
+            FROM pedidos p
+            JOIN pedidos_clientes c ON c.id = p.cliente_id
+            WHERE p.vendedor_usuario_id = ?
+              AND (? = '' OR date(p.created_at) >= ?)
+              AND (COALESCE(p.status,'aberto') NOT IN ('enviado','retirado','entregue')
+                   -- Concluídos: só os com data real de despacho/entrega nos últimos 15 dias
+                   -- (pedidos antigos sem data ficam só na lista geral)
+                   OR COALESCE(NULLIF(p.data_entrega,''), NULLIF(p.data_despacho,'')) >= date('now','localtime','-15 days'))
+            ORDER BY p.status_desde ASC, p.id ASC
+        """, (uid, desde, desde)).fetchall()
+        visto = conn.execute("SELECT meus_pedidos_visto_em FROM usuarios WHERE id=?", (uid,)).fetchone()
+        visto_em = visto["meus_pedidos_visto_em"] if visto else None
+        novidades = conn.execute(f"""
+            SELECT h.id, h.status, h.em, h.usuario, p.id AS pedido_id, p.numero_pedido, p.nota_fiscal,
+                   c.razao_social AS cliente_nome
+            FROM pedidos_status_hist h
+            JOIN pedidos p ON p.id = h.pedido_id
+            JOIN pedidos_clientes c ON c.id = p.cliente_id
+            WHERE p.vendedor_usuario_id = ?
+              AND (? = '' OR date(p.created_at) >= ?)
+              AND h.status IN ('produzido','enviado','retirado','em_estoque')
+              AND NOT (h.status = 'produzido' AND p.status = 'produzido'
+                       AND ({_sql_revenda_pendente('p')} + {_sql_embalagem_pendente('p')}) > 0)
+              AND h.em > COALESCE(?, datetime('now','localtime','-3 days'))
+            ORDER BY h.id DESC
+            LIMIT 30
+        """, (uid, desde, desde, visto_em)).fetchall()
+        return {
+            "pedidos": [dict(r) for r in rows],
+            "novidades": _sem_repetir_novidades(novidades),
+            "visto_em": visto_em,
+            "mostrar_desde": desde,
+            "prazos": _prazos_parados(conn),
+        }
+    finally:
+        conn.close()
+
+
+# ─── PORTAL DO VENDEDOR: histórico por mês, busca, "Meu mês", ficha do cliente ─
+# O que é TRABALHO (pendente) vem do /meus; o HISTÓRICO vem por mês e por página,
+# direto do servidor — a tela não precisa mais baixar todos os pedidos de uma vez.
+
+STATUS_CONCL_SQL = "('enviado','retirado','entregue')"
+SQL_DATA_CONCL = "COALESCE(NULLIF(p.data_entrega,''), NULLIF(p.data_despacho,''))"
+
+
+def _mes_ok(mes: str) -> str:
+    mes = (mes or "").strip()[:7]
+    if len(mes) == 7 and mes[4] == "-" and mes[:4].isdigit() and mes[5:].isdigit():
+        return mes
+    return datetime.date.today().strftime("%Y-%m")
+
+
+def _mes_anterior(mes: str) -> str:
+    a, m = int(mes[:4]), int(mes[5:7])
+    return f"{a - 1}-12" if m == 1 else f"{a}-{m - 1:02d}"
+
+
+def _mes_somar(mes: str, n: int) -> str:
+    a, m = int(mes[:4]), int(mes[5:7]) - 1 + n
+    return f"{a + m // 12}-{m % 12 + 1:02d}"
+
+
+def _campos_pedido_vendedor() -> str:
+    return f"""p.id, p.numero_pedido, p.status, p.status_desde, p.prazo_entrega, p.transportadora, p.frete,
+        p.previsao_entrega, p.retirada_prevista, p.cotacao_enviada_em, p.cotacao_numero, p.obs_vendedor, p.nota_fiscal,
+        p.data_despacho, p.data_entrega, p.created_at, p.cliente_id,
+        COALESCE(p.origem_estoque_cliente,0) AS origem_estoque_cliente,
+        COALESCE(p.para_estoque_cliente,0) AS para_estoque_cliente,
+        COALESCE(p.revenda_bloqueado,0) AS revenda_bloqueado,
+        CASE WHEN p.nf_arquivo IS NOT NULL AND p.nf_arquivo != '' THEN 1 ELSE 0 END AS tem_nf_pdf, p.nf_chave,
+        CASE WHEN p.arquivo_original IS NOT NULL AND p.arquivo_original != '' THEN 1 ELSE 0 END AS tem_original,
+                   (SELECT COUNT(*) FROM pedidos_artes pa WHERE pa.pedido_id = p.id) AS tem_arte,
+        c.razao_social AS cliente_nome, c.nome_fantasia,
+        CAST(julianday('now','localtime') - julianday(p.status_desde) AS INTEGER) AS dias_na_etapa,
+        julianday(p.prazo_entrega) - julianday('now') AS dias_restantes,
+        {SQL_VALOR_PEDIDO} AS valor_total,
+        {_sql_cliente_novo('p')} AS cliente_novo,
+        (SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = p.id) AS total_itens,
+        (SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = p.id AND i.status = 'entregue') AS itens_entregues,
+        (SELECT COUNT(*) FROM pedidos_itens i WHERE i.pedido_id = p.id
+            AND (i.qtd_produzida > 0 OR i.status IN ('em_producao','produzido','entregue'))) AS itens_iniciados"""
+
+
+@router.get("/meus/historico")
+def meus_historico(modo: str = "todos", mes: str = "", status: str = "", pagina: int = 1, por_pagina: int = 15,
+                   current_user: dict = Depends(get_current_user)):
+    """modo=concluidos → concluídos no mês (data de saída/entrega);
+    modo=todos → lançados no mês, ou mes=3m: últimos 3 meses (com resumo por mês).
+    Pedidos mais antigos que isso ficam no 'arquivo': escolhendo o mês ou pela busca."""
+    uid = current_user["id"]
+    pagina = max(1, int(pagina or 1))
+    por_pagina = min(100, max(5, int(por_pagina or 15)))
+    conn = get_conn()
+    try:
+        if modo == "concluidos":
+            mes = _mes_ok(mes)
+            data_ref = SQL_DATA_CONCL
+            where = f"p.vendedor_usuario_id = ? AND p.status IN {STATUS_CONCL_SQL} AND substr({data_ref},1,7) = ?"
+            params = [uid, mes]
+        else:
+            data_ref = "date(p.created_at)"
+            if (mes or "3m") == "3m":
+                ini = _mes_somar(datetime.date.today().strftime("%Y-%m"), -2) + "-01"
+                where = "p.vendedor_usuario_id = ? AND date(p.created_at) >= ?"
+                params = [uid, ini]
+                mes = "3m"
+            else:
+                mes = _mes_ok(mes)
+                where = "p.vendedor_usuario_id = ? AND substr(p.created_at,1,7) = ?"
+                params = [uid, mes]
+            if status:
+                where += " AND COALESCE(p.status,'aberto') = ?"
+                params.append(status)
+        base = f"FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id WHERE {where}"
+        grupos = [dict(r) for r in conn.execute(f"""
+            SELECT substr({data_ref},1,7) AS mes, COUNT(*) AS qtd, SUM({SQL_VALOR_PEDIDO}) AS valor
+            {base} GROUP BY substr({data_ref},1,7) ORDER BY 1 DESC""", params).fetchall()]
+        total = sum(g["qtd"] for g in grupos)
+        itens = [dict(r) for r in conn.execute(f"""
+            SELECT {_campos_pedido_vendedor()}, substr({data_ref},1,10) AS data_ref
+            {base} ORDER BY {data_ref} DESC, p.id DESC LIMIT ? OFFSET ?""",
+            params + [por_pagina, (pagina - 1) * por_pagina]).fetchall()]
+        remessas = []
+        if modo == "concluidos":
+            try:
+                from rotas.remessas import _listar_remessas
+                remessas = _listar_remessas(conn, """p.vendedor_usuario_id = ? AND r.status IN ('enviado','retirado')
+                    AND substr(COALESCE(r.data_despacho, r.concluido_em, r.criado_em),1,7) = ?""", (uid, mes))
+            except Exception:
+                remessas = []
+        return {"modo": modo, "mes": mes, "pagina": pagina, "por_pagina": por_pagina, "total": total,
+                "valor_total": sum((g["valor"] or 0) for g in grupos), "grupos": grupos,
+                "itens": itens, "remessas": remessas}
+    finally:
+        conn.close()
+
+
+@router.get("/meus/busca")
+def meus_busca(q: str = "", current_user: dict = Depends(get_current_user)):
+    """Busca do topo do portal: nº do pedido, cliente ou NF, em QUALQUER mês (inclusive o arquivo)."""
+    q = (q or "").strip()
+    if len(q) < 2:
+        return {"itens": [], "remessas": []}
+    uid = current_user["id"]
+    like = f"%{q}%"
+    conn = get_conn()
+    try:
+        itens = [dict(r) for r in conn.execute(f"""
+            SELECT {_campos_pedido_vendedor()}
+            FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
+            WHERE p.vendedor_usuario_id = ?
+              AND (p.numero_pedido LIKE ? OR c.razao_social LIKE ? OR c.nome_fantasia LIKE ? OR p.nota_fiscal LIKE ?)
+            ORDER BY p.id DESC LIMIT 60""", (uid, like, like, like, like)).fetchall()]
+        try:
+            from rotas.remessas import _listar_remessas
+            remessas = _listar_remessas(conn, """p.vendedor_usuario_id = ? AND r.status != 'cancelada'
+                AND (p.numero_pedido LIKE ? OR c.razao_social LIKE ? OR r.nota_fiscal LIKE ?)""", (uid, like, like, like))[:30]
+        except Exception:
+            remessas = []
+        return {"itens": itens, "remessas": remessas}
+    finally:
+        conn.close()
+
+
+def _numeros_mes(conn, uid, mes: str) -> dict:
+    """Vendido (lançado), produzido, faturado (saiu) e clientes novos de um vendedor no mês."""
+    v = conn.execute(f"""SELECT COUNT(*) AS qtd, COALESCE(SUM({SQL_VALOR_PEDIDO}),0) AS valor,
+                                COALESCE(SUM({_sql_cliente_novo('p')}),0) AS novos
+                         FROM pedidos p WHERE p.vendedor_usuario_id = ? AND COALESCE(p.origem_estoque_cliente,0) = 0
+                           AND substr(p.created_at,1,7) = ?""", (uid, mes)).fetchone()
+    pr = conn.execute(f"""SELECT COUNT(*) AS qtd, COALESCE(SUM({SQL_VALOR_PEDIDO}),0) AS valor FROM pedidos p
+                          WHERE p.vendedor_usuario_id = ? AND COALESCE(p.origem_estoque_cliente,0) = 0
+                            AND p.id IN (SELECT h.pedido_id FROM pedidos_status_hist h
+                                         WHERE h.status IN ('produzido','em_estoque') AND substr(h.em,1,7) = ?)""",
+                       (uid, mes)).fetchone()
+    f = conn.execute(f"""SELECT COUNT(*) AS qtd, COALESCE(SUM({SQL_VALOR_PEDIDO}),0) AS valor FROM pedidos p
+                         WHERE p.vendedor_usuario_id = ? AND p.status IN {STATUS_CONCL_SQL}
+                           AND substr({SQL_DATA_CONCL},1,7) = ?""", (uid, mes)).fetchone()
+    return {"mes": mes, "vendido": {"qtd": v["qtd"], "valor": v["valor"]}, "clientes_novos": v["novos"],
+            "produzido": {"qtd": pr["qtd"], "valor": pr["valor"]}, "faturado": {"qtd": f["qtd"], "valor": f["valor"]}}
+
+
+@router.get("/meus/mes")
+def meu_mes(mes: str = "", current_user: dict = Depends(get_current_user)):
+    """Card 'Meu mês' do vendedor: números do mês e do mês anterior, e os clientes novos."""
+    mes = _mes_ok(mes)
+    uid = current_user["id"]
+    conn = get_conn()
+    try:
+        novos = [dict(r) for r in conn.execute(f"""
+            SELECT p.id, p.numero_pedido, p.created_at, p.status, p.cliente_id, c.razao_social AS cliente_nome,
+                   {SQL_VALOR_PEDIDO} AS valor_total
+            FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
+            WHERE p.vendedor_usuario_id = ? AND substr(p.created_at,1,7) = ? AND {_sql_cliente_novo('p')} = 1
+            ORDER BY p.created_at DESC""", (uid, mes)).fetchall()]
+        return {"atual": _numeros_mes(conn, uid, mes), "anterior": _numeros_mes(conn, uid, _mes_anterior(mes)),
+                "novos": novos}
+    finally:
+        conn.close()
+
+
+@router.get("/clientes/{cid}/ficha")
+def ficha_cliente(cid: int, current_user: dict = Depends(get_current_user)):
+    """Histórico do cliente: pedidos, totais e o estoque guardado. O vendedor vê só os pedidos dele."""
+    conn = get_conn()
+    try:
+        cli = conn.execute("SELECT * FROM pedidos_clientes WHERE id=?", (cid,)).fetchone()
+        if not cli:
+            raise HTTPException(404, "Cliente não encontrado")
+        where, params = "p.cliente_id = ?", [cid]
+        if current_user.get("role") == "comercial":
+            where += " AND p.vendedor_usuario_id = ?"
+            params.append(current_user["id"])
+        peds = [dict(r) for r in conn.execute(f"""
+            SELECT {_campos_pedido_vendedor()}, uv.nome AS vendedor_nome
+            FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE {where} ORDER BY p.created_at DESC, p.id DESC LIMIT 300""", params).fetchall()]
+        vendas = [p for p in peds if not p["origem_estoque_cliente"]]
+        datas = sorted(str(p["created_at"] or "")[:10] for p in vendas if p["created_at"])
+        total = sum(p["valor_total"] or 0 for p in vendas)
+        estoque = []
+        try:
+            estoque = [dict(r) for r in conn.execute("""
+                SELECT descricao, produto_id, SUM(quantidade) AS saldo FROM estoque_cliente_mov
+                WHERE cliente_id = ? GROUP BY produto_id, descricao HAVING SUM(quantidade) > 0
+                ORDER BY descricao""", (cid,)).fetchall()]
+        except Exception:
+            pass
+        c = dict(cli)
+        return {"cliente": {k: c.get(k) for k in ("id", "razao_social", "nome_fantasia", "cnpj", "cidade", "uf",
+                                                    "telefone", "email", "contato")},
+                "resumo": {"pedidos": len(vendas), "valor_total": total, "ticket_medio": (total / len(vendas)) if vendas else 0,
+                           "primeiro": datas[0] if datas else None, "ultimo": datas[-1] if datas else None},
+                "pedidos": peds, "estoque": estoque}
+    finally:
+        conn.close()
+
+
+@router.get("/clientes-novos")
+def clientes_novos(mes: str = "", current_user: dict = Depends(get_current_user)):
+    """Painel do Gestor: clientes que fizeram o PRIMEIRO pedido no mês, por vendedor, e a série dos últimos 6 meses."""
+    if current_user.get("role") != "gestor" and not verificar_permissao("pedidos", "ver", current_user):
+        raise HTTPException(403, "Sem permissão")
+    mes = _mes_ok(mes)
+    so_meus = current_user.get("role") == "comercial"
+    filtro = " AND p.vendedor_usuario_id = ?" if so_meus else ""
+    extra = [current_user["id"]] if so_meus else []
+    conn = get_conn()
+    try:
+        lista = [dict(r) for r in conn.execute(f"""
+            SELECT p.id, p.numero_pedido, p.created_at, p.status, p.cliente_id, c.razao_social AS cliente_nome,
+                   c.cidade, c.uf, COALESCE(uv.nome, p.vendedor, '—') AS vendedor_nome, {SQL_VALOR_PEDIDO} AS valor_total
+            FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE substr(p.created_at,1,7) = ? AND {_sql_cliente_novo('p')} = 1 {filtro}
+            ORDER BY p.created_at DESC""", [mes] + extra).fetchall()]
+        por_vendedor = {}
+        for x in lista:
+            v = por_vendedor.setdefault(x["vendedor_nome"], {"vendedor": x["vendedor_nome"], "qtd": 0, "valor": 0})
+            v["qtd"] += 1
+            v["valor"] += x["valor_total"] or 0
+        ini = _mes_somar(mes, -5)
+        serie_rows = {r["mes"]: r["qtd"] for r in conn.execute(f"""
+            SELECT substr(p.created_at,1,7) AS mes, COUNT(*) AS qtd FROM pedidos p
+            WHERE substr(p.created_at,1,7) BETWEEN ? AND ? AND {_sql_cliente_novo('p')} = 1 {filtro}
+            GROUP BY 1""", [ini, mes] + extra).fetchall()}
+        serie = [{"mes": _mes_somar(ini, k), "qtd": serie_rows.get(_mes_somar(ini, k), 0)} for k in range(6)]
+        return {"mes": mes, "clientes": lista, "por_vendedor": sorted(por_vendedor.values(), key=lambda v: -v["qtd"]),
+                "serie": serie}
+    finally:
+        conn.close()
+
+
+# ─── LIMPEZA DE PEDIDOS ANTIGOS (Gestor) ─────────────────────────────────────
+# Pedidos de antes do sistema que ficaram parados no meio do fluxo: o Gestor marca em lote como entregues.
+
+class LimpezaIn(BaseModel):
+    ids: List[int]
+    data_entrega: Optional[str] = ""
+
+
+@router.get("/limpeza/candidatos")
+def limpeza_candidatos(antes: str = "", current_user: dict = Depends(get_current_user)):
+    if current_user.get("role") != "gestor":
+        raise HTTPException(403, "Só o Gestor faz a limpeza de pedidos antigos")
+    conn = get_conn()
+    try:
+        antes = (antes or "").strip()[:10] or _vendedor_desde(conn) or datetime.date.today().isoformat()
+        rows = conn.execute(f"""
+            SELECT p.id, p.numero_pedido, p.status, p.created_at, p.status_desde, c.razao_social AS cliente_nome,
+                   COALESCE(uv.nome, p.vendedor, '—') AS vendedor_nome, {SQL_VALOR_PEDIDO} AS valor_total,
+                   CAST(julianday('now','localtime') - julianday(p.status_desde) AS INTEGER) AS dias_na_etapa
+            FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE COALESCE(p.status,'aberto') NOT IN ('enviado','retirado','entregue','em_estoque')
+              AND date(p.created_at) < ?
+            ORDER BY p.created_at ASC LIMIT 1000""", (antes,)).fetchall()
+        return {"antes": antes, "pedidos": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@router.post("/limpeza/marcar-entregue")
+def limpeza_marcar_entregue(body: LimpezaIn, current_user: dict = Depends(get_current_user)):
+    if current_user.get("role") != "gestor":
+        raise HTTPException(403, "Só o Gestor faz a limpeza de pedidos antigos")
+    data_ent = (body.data_entrega or "").strip()[:10] or datetime.date.today().isoformat()
+    conn = get_conn()
+    try:
+        feitos = 0
+        for pid in body.ids[:1000]:
+            ped = conn.execute("SELECT status FROM pedidos WHERE id=?", (pid,)).fetchone()
+            if not ped or (ped["status"] or "aberto") in ("enviado", "retirado", "entregue", "em_estoque"):
+                continue
+            conn.execute("UPDATE pedidos SET status='entregue', data_entrega=? WHERE id=?", (data_ent, pid))
+            _marcar_usuario_hist(conn, pid, current_user)
+            conn.execute("UPDATE pedidos_itens SET status='entregue' WHERE pedido_id=?", (pid,))
+            try:
+                conn.execute("""UPDATE pedidos_remessas SET status='cancelada', status_desde=datetime('now','localtime')
+                                WHERE pedido_id=? AND status IN ('aguardando_cliente','aguardando_nf','aguardando_retirada')""", (pid,))
+            except Exception:
+                pass
+            feitos += 1
+        if feitos:
+            conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                            VALUES (?, 'limpeza_pedidos', 'pedidos', NULL, ?, '', 'entregue')""",
+                         (_nome_usuario(current_user), f"{feitos} pedido(s) antigo(s) marcados como entregues na limpeza"))
+        conn.commit()
+        return {"mensagem": f"{feitos} pedido(s) marcados como entregues.", "feitos": feitos}
+    finally:
+        conn.close()
+
+
+@router.post("/{id}/guardar-estoque-cliente")
+def guardar_no_estoque_cliente(id: int, current_user: dict = Depends(get_current_user)):
+    """Gestor / Estoque / Expedição: manda um pedido PRONTO inteiro para o estoque do cliente
+    (sem a Produção ter marcado o check). Entram todos os itens, revenda também."""
+    if not (current_user.get("role") == "gestor" or verificar_permissao("estoque", "movimentar", current_user)
+            or verificar_permissao("expedicao", "despachar", current_user)):
+        raise HTTPException(403, "Só o Gestor, o Estoque ou a Expedição podem guardar o pedido no estoque do cliente")
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        ped = cur.execute("SELECT id, numero_pedido, status, nota_fiscal, data_despacho FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        st_ant = ped["status"] or "aberto"
+        # Entregue sem NF (marcado à mão / limpeza / sistema antigo) que na verdade está guardado aqui: só o Gestor
+        entregue_sem_nf = st_ant == "entregue" and not (ped["nota_fiscal"] or "").strip() and not (ped["data_despacho"] or "").strip()
+        if entregue_sem_nf and current_user.get("role") != "gestor":
+            raise HTTPException(403, "Pedido marcado como Entregue: só o Gestor pode passar para o estoque do cliente.")
+        if st_ant != "produzido" and not entregue_sem_nf:
+            raise HTTPException(400, "Só dá para guardar no estoque do cliente um pedido PRODUZIDO (pronto e ainda sem frete/retirada) "
+                                     "ou, pelo Gestor, um Entregue sem nota fiscal.")
+        if _revenda_pendente(conn, id) > 0:
+            raise HTTPException(400, "Separe primeiro os itens de revenda deste pedido.")
+        if cur.execute("SELECT 1 FROM pedidos_remessas WHERE pedido_id=? AND status != 'cancelada'", (id,)).fetchone():
+            raise HTTPException(400, "Este pedido já tem envio parcial (remessa). Cancele a remessa antes.")
+        if entregue_sem_nf:
+            cur.execute("UPDATE pedidos SET data_entrega=NULL WHERE id=?", (id,))
+        cur.execute("""UPDATE pedidos SET para_estoque_cliente=2, status='em_estoque', revenda_bloqueado=0,
+                       transportadora=NULL, frete=0, previsao_entrega=NULL, retirada_prevista=NULL, cotacao_numero=NULL,
+                       cotacao_enviada_em=NULL, cotacao_enviada_por=NULL WHERE id=?""", (id,))
+        _marcar_usuario_hist(conn, id, current_user)
+        _entrada_estoque_cliente(cur, id)
+        n = cur.execute("SELECT COUNT(*) FROM estoque_cliente_mov WHERE pedido_id=? AND tipo='entrada'", (id,)).fetchone()[0]
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'guardar_estoque_cliente', 'pedidos', ?, ?, ?, 'em_estoque')""",
+                     (_nome_usuario(current_user), id, f"Pedido {ped['numero_pedido']} guardado no estoque do cliente ({n} item(ns))", st_ant))
+        conn.commit()
+        return {"mensagem": f"Pedido {ped['numero_pedido']} guardado no estoque do cliente ({n} item(ns)). O vendedor faz as entregas pela aba Estoque dos meus clientes."}
+    finally:
+        conn.close()
+
+
+@router.get("/{id}/arquivo-original")
+def ver_arquivo_original(id: int, current_user: dict = Depends(get_current_user)):
+    """Abre o arquivo original importado (cópia perfeita do pedido do sistema de vendas)."""
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT arquivo_original, arquivo_original_nome, numero_pedido, vendedor_usuario_id FROM pedidos WHERE id=?", (id,)).fetchone()
+    finally:
+        conn.close()
+    if not ped:
+        raise HTTPException(404, "Pedido não encontrado")
+    if current_user.get("role") == "comercial" and ped["vendedor_usuario_id"] != current_user["id"]:
+        raise HTTPException(403, "Pedido de outro vendedor")
+    caminho = os.path.join(_pasta_originais(), os.path.basename(ped["arquivo_original"] or ""))
+    if not ped["arquivo_original"] or not os.path.exists(caminho):
+        raise HTTPException(404, "Este pedido não tem o arquivo original guardado")
+    ext = os.path.splitext(caminho)[1].lower()
+    tipos = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xls": "application/vnd.ms-excel",
+             ".csv": "text/csv", ".txt": "text/plain"}
+    nome = ped["arquivo_original_nome"] or f"Pedido_{ped['numero_pedido']}{ext}"
+    return FileResponse(caminho, media_type=tipos.get(ext, "application/octet-stream"),
+                        headers={"Content-Disposition": f'inline; filename="{os.path.basename(nome)}"'})
+
+
+@router.post("/{id}/arquivo-original")
+async def anexar_arquivo_original(id: int, arquivo: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+    """Anexa (ou troca) o PDF original de um pedido — para pedidos importados antes de o sistema guardar o arquivo."""
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT id, vendedor_usuario_id FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        role = current_user.get("role")
+        if role == "comercial":
+            if ped["vendedor_usuario_id"] != current_user["id"]:
+                raise HTTPException(403, "Pedido de outro vendedor")
+        elif role != "gestor" and not verificar_permissao("pedidos", "editar", current_user):
+            raise HTTPException(403, "Sem permissão")
+        dados = await arquivo.read()
+        if not dados:
+            raise HTTPException(400, "Arquivo vazio")
+        if len(dados) > 25 * 1024 * 1024:
+            raise HTTPException(400, "Arquivo muito grande (máx. 25 MB)")
+        ext = (os.path.splitext(arquivo.filename or "")[1] or ".pdf").lower()
+        if ext not in (".pdf", ".png", ".jpg", ".jpeg", ".xlsx", ".xls", ".csv", ".txt"):
+            raise HTTPException(400, "Envie o pedido em PDF (ou imagem/planilha)")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(dados)
+            tmp_path = tmp.name
+        try:
+            _vincular_original(conn, id, tmp_path, arquivo.filename, eh_token=False)
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        conn.commit()
+        return {"mensagem": "Pedido original anexado. O botão PDF agora abre este arquivo."}
+    finally:
+        conn.close()
+
+
+@router.post("/meus/visto")
+def meus_pedidos_visto(current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE usuarios SET meus_pedidos_visto_em = datetime('now','localtime') WHERE id=?",
+                     (current_user["id"],))
+        conn.commit()
+        return {"mensagem": "ok"}
+    finally:
+        conn.close()
+
+
+# ─── PRODUTO PRODUZIDO QUE NÃO ESTAVA NO PEDIDO: INCLUIR ─────────────────────
+
+class IncluirProduzidoIn(BaseModel):
+    produto_id: int
+
+
+@router.post("/{id}/incluir-produto-produzido")
+def incluir_produto_produzido(id: int, body: IncluirProduzidoIn, current_user: dict = Depends(get_current_user)):
+    """Produção lançada com um produto que não está no pedido (⚠ Fora do pedido) e que REALMENTE
+    faz parte da venda: inclui o item no pedido com a quantidade já produzida. O estoque não muda
+    (a baixa já foi feita no lançamento); só o pedido passa a ter o item."""
+    if current_user.get("role") == "comercial" or not (
+            current_user.get("role") == "gestor" or verificar_permissao("pedidos", "editar", current_user)):
+        raise HTTPException(403, "Só o gestor (ou quem edita pedidos) inclui item no pedido.")
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        ped = cur.execute("SELECT id, numero_pedido FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        if cur.execute("SELECT 1 FROM pedidos_itens WHERE pedido_id=? AND produto_id=?", (id, body.produto_id)).fetchone():
+            raise HTTPException(400, "Este produto já está no pedido.")
+        prod = cur.execute("SELECT id, nome, preco FROM estoque_produtos WHERE id=?", (body.produto_id,)).fetchone()
+        if not prod:
+            raise HTTPException(404, "Produto não encontrado no estoque.")
+        qtd = cur.execute("""SELECT COALESCE(SUM(i.quantidade), 0) FROM producao_diaria_itens i
+                             JOIN producao_diaria pd ON pd.id = i.producao_diaria_id
+                             WHERE pd.pedido_numero = ? AND i.produto_estoque_id = ?""",
+                          (ped["numero_pedido"], body.produto_id)).fetchone()[0] or 0
+        if qtd <= 0:
+            raise HTTPException(400, "Não há produção deste produto lançada no pedido.")
+        cur.execute("""INSERT INTO pedidos_itens (pedido_id, produto_id, descricao, quantidade, unidade,
+                       valor_unitario, desconto, qtd_produzida, status)
+                       VALUES (?, ?, ?, ?, 'unidade', ?, 0, 0, 'aberto')""",
+                    (id, prod["id"], prod["nome"], qtd, prod["preco"] or 0))
+        cur.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'incluir_produto_produzido', 'pedidos', ?, ?, '', ?)""",
+                    (_nome_usuario(current_user), id,
+                     f"Pedido {ped['numero_pedido']}: incluído {prod['nome']} (estava fora do pedido)", f"{qtd:g}"))
+        _sincronizar_progresso_itens(cur, id)
+        _recalc_status_pedido(cur, id)
+        conn.commit()
+        return {"mensagem": f"{prod['nome']} incluído no pedido {ped['numero_pedido']} com {qtd:,.0f} un.".replace(",", ".")}
+    finally:
+        conn.close()
+
+
+# ─── TROCA DE PRODUTO (MARCA) NA PRODUÇÃO JÁ LANÇADA ─────────────────────────
+
+class TrocarProdutoProducaoIn(BaseModel):
+    de_produto_id: int
+    para_produto_id: int
+
+
+@router.post("/{id}/trocar-produto-producao")
+def trocar_produto_producao(id: int, body: TrocarProdutoProducaoIn, current_user: dict = Depends(get_current_user)):
+    """O item do pedido mudou de produto (ex.: ALTACOPO → RIOPLASTIC) depois da produção lançada.
+    Passa os lançamentos de produção DESTE pedido do produto antigo para o novo: devolve ao estoque do
+    produto antigo o que foi baixado (produção, perdas, sobras) e baixa do novo, mantendo o vínculo com o
+    lançamento (editar/excluir a produção depois continua revertendo certo)."""
+    if current_user.get("role") == "comercial" or not (
+            current_user.get("role") == "gestor"
+            or verificar_permissao("producao", "editar", current_user)
+            or verificar_permissao("pedidos", "editar", current_user)):
+        raise HTTPException(403, "Sem permissão para corrigir a produção.")
+    de, para = body.de_produto_id, body.para_produto_id
+    if de == para:
+        raise HTTPException(400, "Escolha um produto diferente.")
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT numero_pedido FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        prods = {r["id"]: r for r in conn.execute("SELECT id, nome FROM estoque_produtos WHERE id IN (?, ?)", (de, para)).fetchall()}
+        if de not in prods or para not in prods:
+            raise HTTPException(400, "Produto não encontrado no estoque.")
+        lancs = conn.execute("SELECT id, produto_estoque_id FROM producao_diaria WHERE pedido_numero = ?",
+                             (ped["numero_pedido"],)).fetchall()
+        alterados, qtd_total, sem_vinculo = 0, 0.0, 0
+        cur = conn.cursor()
+
+        def _saldo(pid):
+            r = cur.execute("SELECT quantidade FROM estoque_saldo WHERE produto_id=?", (pid,)).fetchone()
+            if r is None:
+                cur.execute("INSERT INTO estoque_saldo (produto_id, quantidade) VALUES (?, 0)", (pid,))
+                return 0.0
+            return r["quantidade"] or 0
+
+        from datetime import date as _date
+        hoje = str(_date.today())
+        usuario = _nome_usuario(current_user)
+        num = ped["numero_pedido"]
+        for l in lancs:
+            tem_item = cur.execute("SELECT 1 FROM producao_diaria_itens WHERE producao_diaria_id=? AND produto_estoque_id=?",
+                                   (l["id"], de)).fetchone()
+            if not tem_item and l["produto_estoque_id"] != de:
+                continue
+            movs = cur.execute("""SELECT * FROM estoque_movimentacoes
+                                  WHERE producao_diaria_id=? AND produto_id=? ORDER BY id""", (l["id"], de)).fetchall()
+            if movs:
+                # Com rastro no extrato (antes só trocava o produto da linha, e as duas marcas
+                # ficavam com o extrato sem explicação):
+                #  • marca antiga: as movimentações saem e entra UMA linha de estorno (devolvido);
+                #  • marca nova: as mesmas movimentações são lançadas de novo, com o saldo dela,
+                #    ainda ligadas ao lançamento (editar/excluir depois continua revertendo certo).
+                efeito = sum(_efeito_mov(m) for m in movs)
+                dt_prod = "/".join(reversed(str(movs[0]["data"] or "")[:10].split("-")))
+                for m in movs:
+                    cur.execute("DELETE FROM estoque_movimentacoes WHERE id=?", (m["id"],))
+                _registrar_estorno(cur, de, efeito,
+                                   f"🔁 Troca de marca · pedido {num}: passou para {prods[para]['nome']}",
+                                   usuario, f"Produção de {dt_prod} (lançamento #{l['id']})", hoje)
+                for m in movs:
+                    ef = _efeito_mov(m)
+                    s_para = _saldo(para)
+                    novo = max(0, s_para + ef)
+                    cur.execute("""INSERT INTO estoque_movimentacoes
+                                   (produto_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, tipo_perda,
+                                    responsavel, observacao, data, producao_diaria_id, pedido_numero)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (para, m["tipo"], m["quantidade"], s_para, novo,
+                                 f"{m['motivo'] or 'Produção'} · 🔁 troca de marca (era {prods[de]['nome']})",
+                                 m["tipo_perda"], m["responsavel"],
+                                 ((m["observacao"] + " · ") if m["observacao"] else "") + f"produção de {dt_prod}, trocada por {usuario}",
+                                 hoje, l["id"], m["pedido_numero"] if "pedido_numero" in m.keys() else num))
+                    cur.execute("UPDATE estoque_saldo SET quantidade=?, ultima_atualizacao=datetime('now') WHERE produto_id=?",
+                                (novo, para))
+                qtd_total += -efeito
+            else:
+                sem_vinculo += 1
+            cur.execute("UPDATE producao_diaria_itens SET produto_estoque_id=? WHERE producao_diaria_id=? AND produto_estoque_id=?",
+                        (para, l["id"], de))
+            if l["produto_estoque_id"] == de:
+                cur.execute("UPDATE producao_diaria SET produto_estoque_id=? WHERE id=?", (para, l["id"]))
+            alterados += 1
+        if not alterados:
+            raise HTTPException(400, f"Nenhum lançamento de produção deste pedido usa {prods[de]['nome']}.")
+        cur.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'trocar_produto_producao', 'pedidos', ?, ?, ?, ?)""",
+                    (_nome_usuario(current_user), id,
+                     f"Pedido {ped['numero_pedido']}: {alterados} lançamento(s) de produção trocados de produto",
+                     prods[de]["nome"], prods[para]["nome"]))
+        _sincronizar_progresso_itens(cur, id)
+        conn.commit()
+        msg = f"{alterados} lançamento(s) passaram de {prods[de]['nome']} para {prods[para]['nome']}"
+        if qtd_total:
+            msg += f"; estoque acertado ({qtd_total:g} devolvidos ao produto antigo e baixados do novo)"
+        if sem_vinculo:
+            msg += f". {sem_vinculo} lançamento(s) antigo(s) sem vínculo de estoque: confira o saldo manualmente"
+        return {"mensagem": msg, "lancamentos": alterados, "quantidade": qtd_total, "sem_vinculo": sem_vinculo}
+    finally:
+        conn.close()
+
+
+# ─── PDF DA NOTA FISCAL ──────────────────────────────────────────────────────
+
+NF_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _pasta_nf() -> str:
+    pasta = os.path.join(os.path.dirname(os.path.abspath(_database.DB_PATH)), "notas_fiscais")
+    os.makedirs(pasta, exist_ok=True)
+    return pasta
+
+
+def _pode_anexar_nf(current_user: dict) -> bool:
+    return current_user.get("role") == "gestor" or verificar_permissao("expedicao", "despachar", current_user)
+
+
+def _ler_numero_nf(caminho: str) -> str:
+    """Tenta achar o número da NF no PDF (DANFE): pela chave de acesso (44 dígitos,
+    nNF nas posições 26–34) ou por 'Nº 000.123.456'. Vazio se não achar."""
+    try:
+        from pypdf import PdfReader
+        texto = "\n".join((pg.extract_text() or "") for pg in PdfReader(caminho).pages[:2])
+    except Exception:
+        return ""
+    so_digitos = re.sub(r"[ .\-]", "", texto)
+    m = re.search(r"(?<!\d)(\d{2}\d{4}\d{14}55\d{3}(\d{9})\d{10})(?!\d)", so_digitos)
+    if m:
+        return str(int(m.group(2)))
+    m = re.search(r"N[º°oO]\.?\s*:?\s*(\d{3}\.?\d{3}\.?\d{3}|\d{1,9})", texto)
+    if m:
+        return str(int(re.sub(r"\D", "", m.group(1))))
+    return ""
+
+
+def _ler_chave_nf(caminho: str) -> str:
+    """Chave de acesso da NF-e (44 dígitos) lida do PDF do DANFE. Vazio se não achar."""
+    try:
+        from pypdf import PdfReader
+        texto = "\n".join((pg.extract_text() or "") for pg in PdfReader(caminho).pages[:2])
+    except Exception:
+        return ""
+    so_digitos = re.sub(r"[ .\-\n\r\t]", "", texto)
+    # cUF(2) AAMM(4) CNPJ(14) modelo 55/65(2) série(3) nNF(9) tpEmis+cNF(9) DV(1)
+    for m in re.finditer(r"(?<!\d)(\d{20}(?:55|65)\d{22})(?!\d)", so_digitos):
+        chave = m.group(1)
+        if _dv_chave_ok(chave):
+            return chave
+    m = re.search(r"(?<!\d)(\d{20}(?:55|65)\d{22})(?!\d)", so_digitos)
+    return m.group(1) if m else ""
+
+
+def _dv_chave_ok(chave: str) -> bool:
+    """Confere o dígito verificador (módulo 11) da chave de acesso."""
+    if len(chave) != 44 or not chave.isdigit():
+        return False
+    pesos, soma = [2, 3, 4, 5, 6, 7, 8, 9], 0
+    for i, d in enumerate(reversed(chave[:43])):
+        soma += int(d) * pesos[i % 8]
+    resto = soma % 11
+    dv = 0 if resto in (0, 1) else 11 - resto
+    return dv == int(chave[43])
+
+
+@router.post("/{id}/nf-arquivo")
+async def anexar_nf_arquivo(id: int, arquivo: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+    if not _pode_anexar_nf(current_user):
+        raise HTTPException(403, "Só a Expedição (ou o Gestor) anexa a nota fiscal.")
+    dados = await arquivo.read()
+    if not dados.startswith(b"%PDF"):
+        raise HTTPException(400, "Envie o PDF da nota fiscal.")
+    if len(dados) > NF_MAX_BYTES:
+        raise HTTPException(400, "Arquivo maior que 10 MB.")
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT id, nf_arquivo FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        nome = f"{id}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}.pdf"
+        caminho = os.path.join(_pasta_nf(), nome)
+        with open(caminho, "wb") as f:
+            f.write(dados)
+        antigo = ped["nf_arquivo"]
+        chave = _ler_chave_nf(caminho)
+        conn.execute("""UPDATE pedidos SET nf_arquivo=?, nf_arquivo_nome=?, nf_arquivo_em=datetime('now','localtime'),
+                        nf_arquivo_por=?, nf_chave=? WHERE id=?""",
+                     (nome, (arquivo.filename or "nota-fiscal.pdf")[:120], _nome_usuario(current_user), chave or None, id))
+        conn.commit()
+        if antigo and antigo != nome:
+            try:
+                os.remove(os.path.join(_pasta_nf(), os.path.basename(antigo)))
+            except OSError:
+                pass
+        return {"mensagem": "Nota fiscal anexada", "numero_nf": _ler_numero_nf(caminho),
+                "nome": arquivo.filename or "nota-fiscal.pdf", "chave": chave}
+    finally:
+        conn.close()
+
+
+@router.get("/{id}/nf-arquivo")
+def ver_nf_arquivo(id: int, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT vendedor_usuario_id, nf_arquivo, nota_fiscal, numero_pedido FROM pedidos WHERE id=?", (id,)).fetchone()
+    finally:
+        conn.close()
+    if not ped:
+        raise HTTPException(404, "Pedido não encontrado")
+    if current_user.get("role") == "comercial" and ped["vendedor_usuario_id"] != current_user["id"]:
+        raise HTTPException(403, "Este pedido não é seu.")
+    if not ped["nf_arquivo"]:
+        raise HTTPException(404, "Este pedido ainda não tem o PDF da nota fiscal.")
+    caminho = os.path.join(_pasta_nf(), os.path.basename(ped["nf_arquivo"]))
+    if not os.path.isfile(caminho):
+        raise HTTPException(404, "Arquivo da nota fiscal não encontrado no servidor.")
+    nome = f"NF-{ped['nota_fiscal'] or ped['numero_pedido']}.pdf"
+    return FileResponse(caminho, media_type="application/pdf", filename=nome,
+                        headers={"Content-Disposition": f'inline; filename="{nome}"'})
+
+
+@router.delete("/{id}/nf-arquivo")
+def remover_nf_arquivo(id: int, current_user: dict = Depends(get_current_user)):
+    if not _pode_anexar_nf(current_user):
+        raise HTTPException(403, "Só a Expedição (ou o Gestor) remove a nota fiscal.")
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT nf_arquivo FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        conn.execute("UPDATE pedidos SET nf_arquivo=NULL, nf_arquivo_nome=NULL, nf_arquivo_em=NULL, nf_arquivo_por=NULL, nf_chave=NULL WHERE id=?", (id,))
+        conn.commit()
+        if ped["nf_arquivo"]:
+            try:
+                os.remove(os.path.join(_pasta_nf(), os.path.basename(ped["nf_arquivo"])))
+            except OSError:
+                pass
+        return {"mensagem": "PDF da nota fiscal removido"}
+    finally:
+        conn.close()
+
+
+# ─── DADOS PARA COTAÇÃO DE FRETE (CAIXAS, PESO, CUBAGEM) ────────────────────
+
+class VolumeIn(BaseModel):
+    pedido_item_id: Optional[int] = None
+    pedido_itens_ids: Optional[List[int]] = None   # vários itens na mesma caixa
+    descricao: Optional[str] = ""
+    tipo: Optional[str] = "caixa"     # caixa | saco | envelope | pacote | fardo
+    qtd_caixas: float = 1
+    comprimento: float = 0
+    largura: float = 0
+    altura: float = 0
+    peso_caixa: float = 0
+
+
+def _acesso_pedido_cotacao(conn, pedido_id: int, current_user: dict, editar: bool = False):
+    ped = conn.execute("SELECT id, numero_pedido, vendedor_usuario_id, status FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    if not ped:
+        raise HTTPException(404, "Pedido não encontrado")
+    role = current_user.get("role")
+    dono = ped["vendedor_usuario_id"] == current_user.get("id")
+    if role == "comercial" and not dono:
+        raise HTTPException(403, "Este pedido não é seu.")
+    if editar and not _pode_lancar_caixas(current_user):
+        raise HTTPException(403, "As caixas do pedido são informadas pelo Estoque ou pela Expedição.")
+    return ped
+
+
+def _pode_lancar_caixas(current_user: dict) -> bool:
+    """Embalagem é informada por quem separa/embala: Gestor, Estoque (movimentar) e Expedição (despachar).
+    O vendedor só consulta."""
+    role = current_user.get("role")
+    if role == "gestor":
+        return True
+    if role == "comercial":
+        return False
+    return (verificar_permissao("estoque", "movimentar", current_user)
+            or verificar_permissao("expedicao", "despachar", current_user))
+
+
+def _eh_caixa(unidade: str) -> bool:
+    u = (unidade or "").strip().lower()
+    return u.startswith("cx") or u.startswith("caixa")
+
+
+def _cubagem_m3(qtd, c, l, a) -> float:
+    return (qtd or 0) * (c or 0) * (l or 0) * (a or 0) / 1_000_000.0
+
+
+DIVISOR_CUBAGEM_PADRAO = 6000.0
+
+
+def _divisor_cubagem(conn) -> float:
+    """Fator das transportadoras: peso cubado (kg) = A x L x C (cm) / divisor. Padrão 6.000;
+    o gestor muda em Dados da Empresa."""
+    try:
+        r = conn.execute("SELECT valor FROM configuracoes WHERE chave = 'empresa_frete_divisor'").fetchone()
+        v = float(str(r["valor"]).replace(",", ".")) if r and str(r["valor"] or "").strip() else 0
+        return v if v > 0 else DIVISOR_CUBAGEM_PADRAO
+    except Exception:
+        return DIVISOR_CUBAGEM_PADRAO
+
+
+def _peso_cubado(m3: float, divisor: float) -> float:
+    return round((m3 or 0) * 1_000_000.0 / divisor, 2)
+
+
+def _remessado_por_item(conn, pedido_id: int, incluir_pendentes: bool = True) -> dict:
+    """Quantidade de cada item que já saiu (ou está reservada) em remessas parciais."""
+    try:
+        sts = ("aguardando_cliente", "aguardando_nf", "aguardando_retirada", "enviado", "retirado") if incluir_pendentes else ("enviado", "retirado")
+        rows = conn.execute(f"""SELECT ri.pedido_item_id, SUM(ri.quantidade) AS q FROM pedidos_remessa_itens ri
+                               JOIN pedidos_remessas r ON r.id = ri.remessa_id
+                               WHERE r.pedido_id = ? AND r.status IN ({','.join('?' * len(sts))})
+                               GROUP BY ri.pedido_item_id""", (pedido_id, *sts)).fetchall()
+        return {r["pedido_item_id"]: r["q"] or 0 for r in rows}
+    except Exception:
+        return {}
+
+
+def _calcular_cotacao(conn, id: int, qtd_por_item: dict = None, usar_manuais: bool = True) -> dict:
+    """Núcleo do cálculo de caixas/peso/cubagem. qtd_por_item (item_id → quantidade) troca a quantidade
+    do item (remessa parcial, ou o saldo que falta enviar); item com 0 fica de fora."""
+    divisor = _divisor_cubagem(conn)
+    import math
+    _itens_db = conn.execute("""
+        SELECT i.id, i.descricao, i.quantidade, i.unidade, i.produto_id,
+               ep.nome AS produto_nome, ep.codigo AS produto_codigo,
+               COALESCE(ep.embalagem_qtd,0) AS emb_qtd, COALESCE(ep.embalagem_comprimento,0) AS emb_c,
+               COALESCE(ep.embalagem_largura,0) AS emb_l, COALESCE(ep.embalagem_altura,0) AS emb_a,
+               COALESCE(ep.embalagem_peso,0) AS emb_peso, ec.tipo AS categoria_tipo
+        FROM pedidos_itens i
+        LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
+        LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
+        WHERE i.pedido_id = ? ORDER BY i.id
+    """, (id,)).fetchall()
+    itens = []
+    for _r in _itens_db:
+        _d = dict(_r)
+        if qtd_por_item is not None:
+            _d["quantidade"] = qtd_por_item.get(_d["id"], 0)
+            if not _d["quantidade"]:
+                continue
+        itens.append(_d)
+    manuais = [dict(r) for r in conn.execute(
+        "SELECT * FROM pedidos_volumes WHERE pedido_id=? ORDER BY id", (id,)).fetchall()] if usar_manuais else []
+    # Itens de cada caixa manual (uma caixa pode levar vários itens juntos)
+    for m in manuais:
+        ids = {r[0] for r in conn.execute("SELECT pedido_item_id FROM pedidos_volume_itens WHERE volume_id=?", (m["id"],)).fetchall()}
+        if m["pedido_item_id"]:
+            ids.add(m["pedido_item_id"])
+        m["itens_ids"] = sorted(ids)
+    if qtd_por_item is not None:
+        _ids = {i["id"] for i in itens}
+        manuais = [m for m in manuais if not m["itens_ids"] or any(x in _ids for x in m["itens_ids"])]
+    itens_com_manual = {x for m in manuais for x in m["itens_ids"]}
+
+    linhas, avisos = [], []
+    tot_cx = tot_peso = tot_m3 = 0.0
+    for it in itens:
+        nome = it["descricao"] or it["produto_nome"] or "Item"
+        base = {"item_id": it["id"], "descricao": nome, "quantidade": it["quantidade"] or 0,
+                "unidade": it["unidade"] or "", "revenda": it["categoria_tipo"] == "revenda"}
+        if it["id"] in itens_com_manual:
+            linhas.append({**base, "origem": "manual"})
+            continue
+        qtd = float(it["quantidade"] or 0)
+        tem_medida = it["emb_c"] > 0 and it["emb_l"] > 0 and it["emb_a"] > 0
+        if _eh_caixa(it["unidade"]):
+            caixas_exatas = qtd
+        elif it["emb_qtd"] > 0:
+            caixas_exatas = qtd / it["emb_qtd"]
+        else:
+            caixas_exatas = None
+        if caixas_exatas is None or not tem_medida or not it["emb_peso"]:
+            falta = []
+            if not it["produto_id"]:
+                falta.append("item sem produto vinculado")
+            else:
+                if caixas_exatas is None:
+                    falta.append("unidades por caixa")
+                if not tem_medida:
+                    falta.append("medidas da caixa")
+                if not it["emb_peso"]:
+                    falta.append("peso")
+            linhas.append({**base, "origem": "sem_dados", "falta": falta})
+            avisos.append(f"{nome}: falta {', '.join(falta)} — cadastre no produto ou lance as caixas.")
+            continue
+        caixas = math.ceil(round(caixas_exatas, 6))
+        # Peso proporcional: a última caixa pode ir incompleta
+        peso = round(caixas_exatas * it["emb_peso"], 2)
+        m3 = _cubagem_m3(caixas, it["emb_c"], it["emb_l"], it["emb_a"])
+        tot_cx += caixas; tot_peso += peso; tot_m3 += m3
+        linhas.append({**base, "origem": "cadastro", "unid_por_caixa": it["emb_qtd"],
+                       "caixas": caixas, "comprimento": it["emb_c"], "largura": it["emb_l"],
+                       "altura": it["emb_a"], "peso_caixa": it["emb_peso"],
+                       "peso_total": peso, "cubagem_m3": round(m3, 4), "peso_cubado_kg": _peso_cubado(m3, divisor)})
+    for m in manuais:
+        q = m["qtd_caixas"] or 0
+        peso = round(q * (m["peso_caixa"] or 0), 2)
+        m3 = _cubagem_m3(q, m["comprimento"], m["largura"], m["altura"])
+        m["peso_total"] = peso
+        m["cubagem_m3"] = round(m3, 4)
+        m["peso_cubado_kg"] = _peso_cubado(m3, divisor)
+        tot_cx += q; tot_peso += peso; tot_m3 += m3
+    return {
+        "itens": linhas, "manuais": manuais, "avisos": avisos,
+        "completo": not any(l["origem"] == "sem_dados" for l in linhas),
+        "totais": {"caixas": round(tot_cx, 2), "peso_kg": round(tot_peso, 2), "cubagem_m3": round(tot_m3, 4),
+                   "peso_cubado_kg": _peso_cubado(tot_m3, divisor), "divisor_cubagem": divisor,
+                   # a transportadora cobra pelo MAIOR entre o peso real e o cubado
+                   "peso_frete_kg": max(round(tot_peso, 2), _peso_cubado(tot_m3, divisor))},
+    }
+
+
+@router.get("/{id}/cotacao")
+def dados_cotacao(id: int, current_user: dict = Depends(get_current_user)):
+    """Caixas, peso e cubagem do pedido para o vendedor cotar o frete.
+    Cada item é calculado pelo cadastro do produto (unidades por caixa + medidas e peso
+    da caixa fechada). Caixas lançadas à mão e ligadas a um item substituem o cálculo
+    daquele item; lançamentos sem item são somados à parte. Com remessas parciais,
+    calcula só o saldo que ainda falta enviar."""
+    conn = get_conn()
+    try:
+        ped = _acesso_pedido_cotacao(conn, id, current_user)
+        remessado = _remessado_por_item(conn, id)
+        qtd = None
+        if remessado:
+            qtd = {r["id"]: max(0, (r["quantidade"] or 0) - remessado.get(r["id"], 0))
+                   for r in conn.execute("SELECT id, quantidade FROM pedidos_itens WHERE pedido_id=?", (id,)).fetchall()}
+        d = _calcular_cotacao(conn, id, qtd)
+        d.update({"pedido_id": id, "numero_pedido": ped["numero_pedido"], "pode_editar": _pode_lancar_caixas(current_user),
+                  "saldo_restante": bool(remessado)})
+        return d
+    finally:
+        conn.close()
+
+
+@router.post("/{id}/volumes")
+def lancar_volume(id: int, v: VolumeIn, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        _acesso_pedido_cotacao(conn, id, current_user, editar=True)
+        tipo = (v.tipo or "caixa").strip().lower()
+        if tipo not in ("caixa", "saco", "envelope", "pacote", "fardo"):
+            tipo = "caixa"
+        nome_t = {"caixa": "caixa", "saco": "saco", "envelope": "envelope", "pacote": "pacote", "fardo": "fardo"}[tipo]
+        # Saco e envelope: a espessura é opcional (entra um valor pequeno para a cubagem)
+        if tipo in ("saco", "envelope") and (v.altura or 0) <= 0:
+            v.altura = 2 if tipo == "saco" else 1
+        if (v.qtd_caixas or 0) <= 0:
+            raise HTTPException(400, f"Informe a quantidade de {nome_t}s.")
+        if (v.comprimento or 0) <= 0 or (v.largura or 0) <= 0 or (v.altura or 0) <= 0:
+            raise HTTPException(400, f"Informe as medidas do {nome_t}." if tipo != "caixa" else "Informe comprimento, largura e altura da caixa.")
+        if (v.peso_caixa or 0) <= 0:
+            raise HTTPException(400, f"Informe o peso de cada {nome_t}.")
+        ids = list(dict.fromkeys([x for x in (v.pedido_itens_ids or []) if x] or ([v.pedido_item_id] if v.pedido_item_id else [])))
+        for iid in ids:
+            ok = conn.execute("SELECT 1 FROM pedidos_itens WHERE id=? AND pedido_id=?", (iid, id)).fetchone()
+            if not ok:
+                raise HTTPException(400, "Item não pertence a este pedido.")
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO pedidos_volumes (pedido_id, pedido_item_id, descricao, qtd_caixas,
+                        comprimento, largura, altura, peso_caixa, usuario, tipo) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (id, ids[0] if ids else None, (v.descricao or "").strip(), v.qtd_caixas,
+                     v.comprimento, v.largura, v.altura, v.peso_caixa, _nome_usuario(current_user), tipo))
+        vid = cur.lastrowid
+        for iid in ids:
+            cur.execute("INSERT OR IGNORE INTO pedidos_volume_itens (volume_id, pedido_item_id) VALUES (?,?)", (vid, iid))
+        st = conn.execute("SELECT status FROM pedidos WHERE id=?", (id,)).fetchone()["status"]
+        _checar_bloqueio_revenda(conn, id, st)
+        conn.commit()
+        return {"mensagem": "Caixas lançadas"}
+    finally:
+        conn.close()
+
+
+@router.delete("/{id}/volumes/{vid}")
+def excluir_volume(id: int, vid: int, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        _acesso_pedido_cotacao(conn, id, current_user, editar=True)
+        cur = conn.execute("DELETE FROM pedidos_volumes WHERE id=? AND pedido_id=?", (vid, id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Lançamento não encontrado")
+        conn.execute("DELETE FROM pedidos_volume_itens WHERE volume_id=?", (vid,))
+        st = conn.execute("SELECT status FROM pedidos WHERE id=?", (id,)).fetchone()["status"]
+        _checar_bloqueio_revenda(conn, id, st)
+        conn.commit()
+        return {"mensagem": "Lançamento excluído"}
+    finally:
+        conn.close()
+
+
+@router.post("/{id}/definir-envio")
+def definir_envio(id: int, body: DefinirEnvioIn, current_user: dict = Depends(get_current_user)):
+    return _definir_envio(id, body, current_user, False)
+
+
+def _definir_envio(id: int, body: DefinirEnvioIn, current_user: dict, _autorizando: bool = False):
+    """Vendedor informa como o pedido produzido vai sair:
+    - transportadora + frete combinado → Aguardando NF (entra na fila da Expedição);
+    - retirada pelo cliente → Aguardando retirada;
+    - voltar → Produzido (desfaz a escolha enquanto a Expedição não concluiu)."""
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT id, status, numero_pedido, vendedor_usuario_id FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        eh_gestor = current_user.get("role") == "gestor"
+        if not eh_gestor and ped["vendedor_usuario_id"] != current_user["id"]:
+            raise HTTPException(403, "Só o vendedor deste pedido (ou o Gestor) pode definir o envio.")
+        if ped["status"] not in ("produzido",) + STATUS_LIBERADOS:
+            if ped["status"] in STATUS_CONCLUIDOS:
+                raise HTTPException(400, "Este pedido já foi concluído pela Expedição.")
+            raise HTTPException(400, "O pedido ainda não foi produzido.")
+        usuario = _nome_usuario(current_user)
+        modo = (body.modo or "").strip().lower()
+        if modo in ("transportadora", "retirada") and _remessado_por_item(conn, id):
+            restante = sum(max(0, (r["quantidade"] or 0) - _remessado_por_item(conn, id).get(r["id"], 0))
+                           for r in conn.execute("SELECT id, quantidade FROM pedidos_itens WHERE pedido_id=?", (id,)).fetchall())
+            if restante <= 0:
+                raise HTTPException(400, "Todo o pedido já está em remessas parciais; não há saldo para enviar.")
+        if modo in ("transportadora", "retirada") and ped["status"] == "produzido":
+            if _revenda_pendente(conn, id) > 0:
+                raise HTTPException(400, "Este pedido tem itens de revenda ainda não separados. "
+                                         "Ele será liberado para o frete assim que a separação for concluída.")
+            if _embalagem_pendente(conn, id) > 0:
+                raise HTTPException(400, "A embalagem deste pedido ainda não foi informada pelo Estoque/Expedição. "
+                                         "Ele será liberado para o frete assim que as caixas forem informadas.")
+        if modo == "transportadora" and ped["status"] == "produzido" and not eh_gestor and not _autorizando:
+            raise HTTPException(400, "Envie a cotação ao cliente e, quando ele autorizar, clique em "
+                                     "'Cliente autorizou' para o pedido seguir para a Expedição.")
+        if modo == "transportadora":
+            transp = (body.transportadora or "").strip()
+            if not transp:
+                raise HTTPException(400, "Informe a transportadora.")
+            cad = conn.execute("SELECT nome FROM transportadoras WHERE nome = ? COLLATE NOCASE AND ativo = 1",
+                               (transp,)).fetchone()
+            if not cad:
+                raise HTTPException(400, "Escolha uma transportadora cadastrada.")
+            transp = cad["nome"]
+            conn.execute("""UPDATE pedidos SET status='aguardando_nf', transportadora=?, frete=?,
+                            previsao_entrega=?, retirada_prevista=NULL, obs_vendedor=?,
+                            envio_definido_em=datetime('now','localtime'), envio_definido_por=?
+                            WHERE id=?""",
+                         (transp, float(body.frete or 0), (body.previsao_entrega or "").strip(),
+                          (body.obs_vendedor or "").strip(), usuario, id))
+            if body.cotacao_numero is not None:
+                conn.execute("UPDATE pedidos SET cotacao_numero=? WHERE id=?", ((body.cotacao_numero or "").strip()[:60], id))
+            novo = "aguardando_nf"
+        elif modo == "retirada":
+            conn.execute("""UPDATE pedidos SET status='aguardando_retirada', transportadora=NULL, frete=0,
+                            cotacao_enviada_em=NULL, cotacao_enviada_por=NULL,
+                            previsao_entrega=NULL, retirada_prevista=?, obs_vendedor=?,
+                            envio_definido_em=datetime('now','localtime'), envio_definido_por=?
+                            WHERE id=?""",
+                         ((body.retirada_prevista or "").strip() or None, (body.obs_vendedor or "").strip(), usuario, id))
+            novo = "aguardando_retirada"
+        elif modo == "voltar":
+            conn.execute("""UPDATE pedidos SET status='produzido', transportadora=NULL, frete=0,
+                            previsao_entrega=NULL, retirada_prevista=NULL,
+                            envio_definido_em=NULL, envio_definido_por=NULL,
+                            cotacao_enviada_em=NULL, cotacao_enviada_por=NULL,
+                            cotacao_autorizada_em=NULL, cotacao_autorizada_por=NULL WHERE id=?""", (id,))
+            novo = "produzido"
+        else:
+            raise HTTPException(400, "Modo inválido. Use 'transportadora', 'retirada' ou 'voltar'.")
+        _marcar_usuario_hist(conn, id, current_user)
+        conn.commit()
+        msgs = {"aguardando_nf": "Enviado para a Expedição (aguardando NF)",
+                "aguardando_retirada": "Enviado para a Expedição (aguardando retirada)",
+                "produzido": "Pedido voltou para aguardando vendedor"}
+        return {"mensagem": msgs[novo], "status": novo}
+    finally:
+        conn.close()
+
+
+# ─── Autorização do frete pelo cliente ──────────────────────────────────────
+# 1) vendedor envia a cotação (transportadora + frete) → pedido continua Produzido,
+#    na seção "Aguardando autorização do cliente";
+# 2) cliente autoriza → vendedor (ou Gestor) clica "Cliente autorizou" → Aguardando NF (Expedição).
+
+def _ped_para_cotacao(conn, id: int, current_user: dict):
+    ped = conn.execute("SELECT * FROM pedidos WHERE id=?", (id,)).fetchone()
+    if not ped:
+        raise HTTPException(404, "Pedido não encontrado")
+    if current_user.get("role") != "gestor" and ped["vendedor_usuario_id"] != current_user["id"]:
+        raise HTTPException(403, "Só o vendedor deste pedido (ou o Gestor) pode mexer na cotação.")
+    if ped["status"] != "produzido":
+        raise HTTPException(400, "A cotação só pode ser enviada/autorizada com o pedido produzido e ainda com o vendedor.")
+    return ped
+
+
+@router.post("/{id}/enviar-cotacao")
+def enviar_cotacao(id: int, body: DefinirEnvioIn, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        _ped_para_cotacao(conn, id, current_user)
+        if _revenda_pendente(conn, id) > 0:
+            raise HTTPException(400, "Este pedido tem itens de revenda ainda não separados.")
+        if _embalagem_pendente(conn, id) > 0:
+            raise HTTPException(400, "A embalagem deste pedido ainda não foi informada pelo Estoque/Expedição.")
+        rem = _remessado_por_item(conn, id)
+        if rem:
+            restante = sum(max(0, (r["quantidade"] or 0) - rem.get(r["id"], 0))
+                           for r in conn.execute("SELECT id, quantidade FROM pedidos_itens WHERE pedido_id=?", (id,)).fetchall())
+            if restante <= 0:
+                raise HTTPException(400, "Todo o pedido já está em remessas parciais; não há saldo para enviar.")
+        transp = (body.transportadora or "").strip()
+        cad = conn.execute("SELECT nome FROM transportadoras WHERE nome = ? COLLATE NOCASE AND ativo = 1", (transp,)).fetchone() if transp else None
+        if not cad:
+            raise HTTPException(400, "Escolha uma transportadora cadastrada.")
+        conn.execute("""UPDATE pedidos SET transportadora=?, frete=?, previsao_entrega=?, retirada_prevista=NULL, obs_vendedor=?,
+                        cotacao_numero=?, cotacao_enviada_em=datetime('now','localtime'), cotacao_enviada_por=?,
+                        cotacao_autorizada_em=NULL, cotacao_autorizada_por=NULL WHERE id=?""",
+                     (cad["nome"], float(body.frete or 0), (body.previsao_entrega or "").strip(),
+                      (body.obs_vendedor or "").strip(), (body.cotacao_numero or "").strip()[:60] or None,
+                      _nome_usuario(current_user), id))
+        conn.commit()
+        return {"mensagem": "Cotação registrada. Quando o cliente autorizar, clique em 'Cliente autorizou' para ir à Expedição."}
+    finally:
+        conn.close()
+
+
+@router.post("/{id}/autorizar-cotacao")
+def autorizar_cotacao(id: int, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        ped = _ped_para_cotacao(conn, id, current_user)
+        if not ped["cotacao_enviada_em"] or not ped["transportadora"]:
+            raise HTTPException(400, "Este pedido não tem cotação enviada ao cliente.")
+        body = DefinirEnvioIn(modo="transportadora", transportadora=ped["transportadora"], frete=ped["frete"] or 0,
+                              previsao_entrega=ped["previsao_entrega"] or "", obs_vendedor=ped["obs_vendedor"] or "",
+                              cotacao_numero=ped["cotacao_numero"])
+    finally:
+        conn.close()
+    r = _definir_envio(id, body, current_user, True)
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE pedidos SET cotacao_autorizada_em=datetime('now','localtime'), cotacao_autorizada_por=? WHERE id=?",
+                     (_nome_usuario(current_user), id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"mensagem": "Cliente autorizou: pedido enviado para a Expedição (aguardando NF)", "status": r.get("status")}
+
+
+@router.post("/{id}/cancelar-cotacao")
+def cancelar_cotacao(id: int, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        _ped_para_cotacao(conn, id, current_user)
+        conn.execute("""UPDATE pedidos SET transportadora=NULL, frete=0, previsao_entrega=NULL, cotacao_numero=NULL,
+                        cotacao_enviada_em=NULL, cotacao_enviada_por=NULL WHERE id=?""", (id,))
+        conn.commit()
+        return {"mensagem": "Cotação cancelada; o pedido voltou para 'Aguardando você'."}
+    finally:
+        conn.close()
+
+
+@router.post("/{id}/retirar")
+def registrar_retirada(id: int, body: RetiradaIn, current_user: dict = Depends(get_current_user)):
+    """Expedição lança a NF e conclui a retirada pelo cliente."""
+    exigir_permissao("expedicao", "despachar", current_user)
+    conn = get_conn()
+    try:
+        ped = conn.execute("SELECT id, status FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        permitidos = ("aguardando_retirada",)
+        if current_user.get("role") == "gestor":
+            permitidos = permitidos + ("produzido",)
+        if ped["status"] not in permitidos:
+            raise HTTPException(400, "Este pedido não está aguardando retirada.")
+        if not (body.nota_fiscal or "").strip():
+            raise HTTPException(400, "Informe o número da nota fiscal.")
+        pend = _revenda_pendente(conn, id)
+        if pend > 0:
+            raise HTTPException(400, f"Ha {pend} item(ns) de revenda/tampa pendente(s) de separacao. Separe antes de liberar a retirada.")
+        data_ret = (body.data_retirada or "").strip() or datetime.datetime.now().strftime("%Y-%m-%d")
+        conn.execute("""UPDATE pedidos SET status='retirado', nota_fiscal=?, volumes=?, obs_envio=?,
+                        data_despacho=?, transportadora=COALESCE(NULLIF(transportadora,''),'Retirada pelo cliente'),
+                        concluido_por=? WHERE id=?""",
+                     (body.nota_fiscal.strip(), int(body.volumes or 0), (body.obs or "").strip(),
+                      data_ret, _nome_usuario(current_user), id))
+        _marcar_usuario_hist(conn, id, current_user)
+        conn.commit()
+        return {"mensagem": "Retirada registrada", "status": "retirado"}
+    finally:
+        conn.close()
+
+
 @router.get("/alertas/resumo")
 def alertas_pedidos():
     conn = get_conn()
@@ -1235,7 +3669,7 @@ def alertas_pedidos():
     # pedidos que na prática não têm mais nada pendente.
     filtro_produzido_enviado = """
         AND (
-            p.status NOT IN ('produzido','enviado')
+            p.status NOT IN ('produzido','aguardando_nf','aguardando_retirada','enviado','retirado')
             OR EXISTS (
                 SELECT 1 FROM pedidos_itens pi
                 JOIN estoque_produtos ep ON pi.produto_id = ep.id
@@ -1296,7 +3730,7 @@ def fila_producao(status: Optional[str] = None):
         JOIN pedidos_clientes c ON p.cliente_id = c.id
         LEFT JOIN estoque_produtos ep ON i.produto_id = ep.id
         LEFT JOIN estoque_categorias ec ON ep.categoria_id = ec.id
-        WHERE p.status NOT IN ('produzido', 'enviado', 'entregue')
+        WHERE p.status NOT IN ('produzido', 'aguardando_nf', 'aguardando_retirada', 'enviado', 'retirado', 'entregue')
           AND (ec.tipo IS NULL OR ec.tipo != 'revenda')
           AND p.id IN (
               SELECT i2.pedido_id
@@ -1425,8 +3859,167 @@ def marcar_item_separado(id: int, body: MarcarSeparadoIn, current_user: dict = D
     conn.close()
     return {"mensagem": "Item marcado como separado" if body.marcar else "Marcação desfeita", "status_separacao": novo_status}
 
+# ─── RELATÓRIO DE PEDIDOS EM ABERTO ──────────────────────────────────────────
+# Fica antes de GET /{id} para a rota não ser confundida com um id de pedido.
+
+def _status_efetivo_rel(stored, itens):
+    """Mesma regra da lista de Pedidos (listar_pedidos), calculada a partir dos itens."""
+    stored = stored or "aberto"
+    if stored in STATUS_LIBERADOS + STATUS_CONCLUIDOS + ("em_estoque",):
+        return stored
+    tot = len(itens)
+    prod = [i for i in itens if not i["revenda"]]
+    entr = sum(1 for i in itens if i["status"] == "entregue")
+    feitos = sum(1 for i in prod if i["status"] in ("produzido", "entregue")
+                 or (i["quantidade"] > 0 and i["produzida"] >= i["quantidade"]))
+    iniciados = sum(1 for i in prod if i["produzida"] > 0
+                    or i["status"] in ("em_producao", "produzido", "entregue"))
+    if tot > 0 and entr == tot:
+        return "entregue"
+    if not prod or feitos == len(prod):
+        return "produzido"
+    if iniciados > 0:
+        return "em_producao"
+    return stored
+
+
+@router.get("/relatorio-abertos")
+def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
+                              vendedor_id: Optional[int] = None,
+                              prazo_ate: Optional[str] = None,
+                              current_user: dict = Depends(get_current_user)):
+    """Relatório de pedidos em aberto (gestor e produção).
+    status: lista separada por vírgula, comparada com o status efetivo (o mesmo da lista
+    de Pedidos). Vendedor do perfil Comercial só recebe os próprios pedidos."""
+    from datetime import date
+    filtro = [x.strip() for x in (status or "").split(",") if x.strip()]
+    if not filtro:
+        filtro = ["aberto", "em_producao"]
+    hoje = date.today()
+    conn = get_conn()
+    try:
+        sql = """
+            SELECT p.id, p.numero_pedido, p.status, p.prazo_entrega, p.created_at,
+                   p.vendedor, p.vendedor_usuario_id, uv.nome AS vendedor_usuario_nome,
+                   p.prioridade_status, p.info_observacao,
+                   c.razao_social AS cliente_nome, c.nome_fantasia,
+                   (SELECT COUNT(*) FROM pedidos_artes a WHERE a.pedido_id = p.id) AS qtd_artes,
+                   (SELECT COUNT(*) FROM sac_vendas s WHERE s.pedido_id = p.id) AS do_sac
+            FROM pedidos p
+            JOIN pedidos_clientes c ON c.id = p.cliente_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE COALESCE(p.status,'aberto') != 'entregue'
+        """
+        params = []
+        if current_user.get("role") == "comercial":
+            sql += " AND p.vendedor_usuario_id = ?"
+            params.append(current_user["id"])
+            desde = _vendedor_desde(conn)
+            if desde:
+                sql += " AND date(p.created_at) >= ?"
+                params.append(desde)
+        elif vendedor_id:
+            sql += " AND p.vendedor_usuario_id = ?"
+            params.append(vendedor_id)
+        if prazo_ate:
+            sql += " AND date(p.prazo_entrega) <= date(?)"
+            params.append(prazo_ate)
+        try:
+            peds = conn.execute(sql + " ORDER BY p.prazo_entrega ASC, p.numero_pedido", params).fetchall()
+        except Exception:
+            # Banco antigo sem pedidos_artes/sac_vendas: segue sem essas duas colunas
+            sql2 = sql.replace("(SELECT COUNT(*) FROM pedidos_artes a WHERE a.pedido_id = p.id)", "0") \
+                      .replace("(SELECT COUNT(*) FROM sac_vendas s WHERE s.pedido_id = p.id)", "0")
+            peds = conn.execute(sql2 + " ORDER BY p.prazo_entrega ASC, p.numero_pedido", params).fetchall()
+
+        ids = [r["id"] for r in peds]
+        itens_por = {}
+        if ids:
+            marc = ",".join("?" * len(ids))
+            for r in conn.execute(f"""
+                SELECT i.pedido_id, i.descricao, i.quantidade, COALESCE(i.qtd_produzida,0) AS produzida,
+                       i.unidade, COALESCE(i.status,'aberto') AS status,
+                       CASE WHEN ec.tipo = 'revenda' THEN 1 ELSE 0 END AS revenda
+                FROM pedidos_itens i
+                LEFT JOIN estoque_produtos pr ON pr.id = i.produto_id
+                LEFT JOIN estoque_categorias ec ON ec.id = pr.categoria_id
+                WHERE i.pedido_id IN ({marc}) ORDER BY i.pedido_id, i.id""", ids).fetchall():
+                d = dict(r)
+                d["quantidade"] = float(d["quantidade"] or 0)
+                d["produzida"] = float(d["produzida"] or 0)
+                if d["status"] == "entregue" or (d["revenda"] and d["status"] in ("produzido", "entregue")):
+                    d["falta"] = 0.0
+                else:
+                    d["falta"] = max(0.0, d["quantidade"] - d["produzida"])
+                itens_por.setdefault(d["pedido_id"], []).append(d)
+        vendedores = [] if current_user.get("role") == "comercial" else [dict(r) for r in conn.execute(
+            """SELECT DISTINCT u.id, u.nome FROM pedidos p JOIN usuarios u ON u.id = p.vendedor_usuario_id
+               WHERE COALESCE(p.status,'aberto') != 'entregue' ORDER BY u.nome""")]
+    finally:
+        conn.close()
+
+    pedidos, por_produto = [], {}
+    resumo = {"pedidos": 0, "atrasados": 0, "vence_3d": 0, "falta_produzir": 0.0, "itens_pendentes": 0}
+    for r in peds:
+        itens = itens_por.get(r["id"], [])
+        st = _status_efetivo_rel(r["status"], itens)
+        if st not in filtro:
+            continue
+        try:
+            dias = (date.fromisoformat(str(r["prazo_entrega"])[:10]) - hoje).days
+        except Exception:
+            dias = None
+        conta_prazo = st not in ("em_estoque",) + STATUS_POS_PRODUCAO
+        qtd_total = sum(i["quantidade"] for i in itens)
+        qtd_feita = sum(min(i["produzida"], i["quantidade"]) for i in itens if not i["revenda"])
+        qtd_prod = sum(i["quantidade"] for i in itens if not i["revenda"])
+        falta = sum(i["falta"] for i in itens if not i["revenda"])
+        pedidos.append({
+            "id": r["id"], "numero_pedido": r["numero_pedido"],
+            "cliente": r["nome_fantasia"] or r["cliente_nome"], "razao_social": r["cliente_nome"],
+            "vendedor": r["vendedor_usuario_nome"] or r["vendedor"] or "",
+            "data_pedido": str(r["created_at"] or "")[:10], "prazo": str(r["prazo_entrega"] or "")[:10],
+            "dias": dias if conta_prazo else None, "status": st,
+            "prioridade": r["prioridade_status"] == "aprovada",
+            "origem": "SAC" if r["do_sac"] else "Manual", "tem_arte": bool(r["qtd_artes"]),
+            "observacao": r["info_observacao"] or "",
+            "qtd_total": qtd_total, "falta": falta,
+            "pct": round(100 * qtd_feita / qtd_prod) if qtd_prod else 100,
+            "itens": [{k: i[k] for k in ("descricao", "quantidade", "produzida", "falta", "unidade", "status", "revenda")}
+                      for i in itens],
+        })
+        resumo["pedidos"] += 1
+        if conta_prazo and dias is not None:
+            if dias < 0:
+                resumo["atrasados"] += 1
+            elif dias <= 3:
+                resumo["vence_3d"] += 1
+        resumo["falta_produzir"] += falta
+        for i in itens:
+            if i["revenda"] or i["falta"] <= 0:
+                continue
+            resumo["itens_pendentes"] += 1
+            chave = (i["descricao"] or "").strip().upper()
+            g = por_produto.setdefault(chave, {"descricao": (i["descricao"] or "").strip(), "falta": 0.0,
+                                               "pedidos": 0, "prazo_mais_proximo": None})
+            g["falta"] += i["falta"]
+            g["pedidos"] += 1
+            pz = str(r["prazo_entrega"] or "")[:10]
+            if pz and (g["prazo_mais_proximo"] is None or pz < g["prazo_mais_proximo"]):
+                g["prazo_mais_proximo"] = pz
+
+    def _ordem(p):
+        return (p["dias"] is None, p["dias"] if p["dias"] is not None else 0, p["numero_pedido"] or "")
+    pedidos.sort(key=_ordem)
+    return {
+        "gerado_em": __import__("datetime").datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "filtro_status": filtro, "resumo": resumo, "pedidos": pedidos, "vendedores": vendedores,
+        "por_produto": sorted(por_produto.values(), key=lambda g: (g["prazo_mais_proximo"] or "9999", -g["falta"])),
+    }
+
+
 @router.get("/{id}")
-def buscar_pedido(id: int):
+def buscar_pedido(id: int, current_user: dict = Depends(get_current_user)):
     conn = get_conn()
     pedido = conn.execute("""
         SELECT p.*, c.razao_social as cliente_nome, c.nome_fantasia,
@@ -1434,7 +4027,7 @@ def buscar_pedido(id: int):
                c.cep as cliente_cep, c.logradouro as cliente_logradouro,
                c.numero as cliente_numero, c.complemento as cliente_complemento,
                c.bairro as cliente_bairro, c.cidade as cliente_cidade, c.uf as cliente_uf,
-               c.email as cliente_email,
+               c.email as cliente_email, COALESCE(c.estoque_programado,0) as cliente_estoque_programado,
                julianday(p.prazo_entrega) - julianday('now') as dias_restantes
         FROM pedidos p
         JOIN pedidos_clientes c ON p.cliente_id = c.id
@@ -1443,6 +4036,9 @@ def buscar_pedido(id: int):
     if not pedido:
         conn.close()
         raise HTTPException(404, "Pedido não encontrado")
+    if current_user.get("role") == "comercial" and pedido["vendedor_usuario_id"] != current_user["id"]:
+        conn.close()
+        raise HTTPException(403, "Este pedido não é seu.")
     itens = conn.execute("""
         SELECT i.*, ep.nome as produto_nome, ep.codigo as produto_codigo, ec.tipo as categoria_tipo
         FROM pedidos_itens i
@@ -1469,6 +4065,29 @@ def _tamanho_do_nome(nome: str) -> str:
     """Extrai o tamanho do copo (ex.: '300 ml') do nome do produto."""
     m = _RE_TAMANHO_COPO.search(nome or "")
     return f"{m.group(1)} {m.group(2).lower()}" if m else ""
+
+@router.post("/{id}/sincronizar-producao")
+def sincronizar_producao(id: int, current_user: dict = Depends(get_current_user)):
+    """Botão 'Acertar pelo histórico': o progresso dos itens passa a ser o que foi lançado na Produção."""
+    if current_user.get("role") == "comercial" or not (
+        verificar_permissao("producao", "editar", current_user) or verificar_permissao("pedidos", "editar", current_user)):
+        raise HTTPException(403, "Sem permissão para acertar a produção do pedido")
+    conn = get_conn()
+    cur = conn.cursor()
+    ped = cur.execute("SELECT status FROM pedidos WHERE id=?", (id,)).fetchone()
+    if not ped:
+        conn.close()
+        raise HTTPException(404, "Pedido não encontrado")
+    if (ped["status"] or "aberto") not in ("aberto", "em_producao", "produzido"):
+        conn.close()
+        raise HTTPException(400, "Este pedido já saiu da produção (frete/NF definidos) — não dá para acertar por aqui.")
+    mudou = _sincronizar_progresso_itens(cur, id)
+    novo = cur.execute("SELECT status FROM pedidos WHERE id=?", (id,)).fetchone()["status"]
+    conn.commit()
+    conn.close()
+    return {"mensagem": ("Progresso acertado pelo histórico de produção" if mudou else "Já estava certo"),
+            "itens": mudou, "status": novo}
+
 
 @router.get("/{id}/historico-producao")
 def historico_producao_pedido(id: int):
@@ -1498,9 +4117,11 @@ def historico_producao_pedido(id: int):
         ORDER BY p.data ASC, p.id ASC, pdi.id ASC
     """, (pedido["numero_pedido"],)).fetchall()
     itens = conn.execute("""
-        SELECT i.produto_id, SUM(i.quantidade) as pedido, ep.nome as produto_nome, ep.marca as produto_marca
+        SELECT i.produto_id, SUM(i.quantidade) as pedido, ep.nome as produto_nome, ep.marca as produto_marca,
+               MAX(CASE WHEN ec.tipo = 'revenda' THEN 1 ELSE 0 END) as revenda
         FROM pedidos_itens i
         LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
+        LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
         WHERE i.pedido_id = ?
         GROUP BY i.produto_id
         ORDER BY MIN(i.id)
@@ -1520,6 +4141,7 @@ def historico_producao_pedido(id: int):
             "produto_id": it["produto_id"], "produto_nome": it["produto_nome"],
             "produto_marca": it["produto_marca"], "produto_tamanho": _tamanho_do_nome(it["produto_nome"]),
             "pedido": it["pedido"] or 0, "produzido": 0, "perda": 0, "sobra": 0, "fora_do_pedido": False,
+            "revenda": bool(it["revenda"]),
         }
     for l in resultado:
         r = resumo.get(l["produto_id"])
@@ -1539,11 +4161,33 @@ def historico_producao_pedido(id: int):
         resumo_lista.append(r)
 
     total_produzido = sum((l["producao"] or 0) for l in resultado)
+    # Progresso gravado nos itens x histórico: se não bate, a tela oferece "Acertar pelo histórico"
+    conn = get_conn()
+    prog = {r["produto_id"]: r for r in conn.execute("""
+        SELECT i.produto_id, SUM(COALESCE(i.qtd_produzida,0)) AS gravado
+        FROM pedidos_itens i
+        LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
+        LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
+        WHERE i.pedido_id = ? AND i.produto_id IS NOT NULL AND (ec.tipo IS NULL OR ec.tipo != 'revenda')
+        GROUP BY i.produto_id""", (id,)).fetchall()}
+    st_ped = (conn.execute("SELECT status FROM pedidos WHERE id=?", (id,)).fetchone() or {"status": ""})["status"]
+    conn.close()
+    divergente = False
+    for r in resumo_lista:
+        g = prog.get(r["produto_id"])
+        if g is None or r.get("revenda"):
+            continue
+        r["gravado"] = g["gravado"] or 0
+        esperado = min(r["produzido"], r["pedido"] or 0)
+        if r["gravado"] != esperado:
+            r["divergente"] = True
+            divergente = True
     return {"numero_pedido": pedido["numero_pedido"], "lancamentos": resultado,
-            "resumo": resumo_lista, "total_produzido": total_produzido}
+            "resumo": resumo_lista, "total_produzido": total_produzido,
+            "divergente": divergente and (st_ped or "aberto") in ("aberto", "em_producao", "produzido")}
 
 @router.post("/")
-def criar_pedido(p: PedidoIn):
+def criar_pedido(p: PedidoIn, current_user: dict = Depends(get_current_user)):
     conn = get_conn()
     cur = conn.cursor()
     if not p.numero_pedido or not str(p.numero_pedido).strip():
@@ -1561,6 +4205,10 @@ def criar_pedido(p: PedidoIn):
         VALUES (?,?,?,?,?,?,?,?,'aberto',?)""",
         (p.numero_pedido, p.cliente_id, (p.prazo_entrega or ""), p.vendedor, p.observacoes, p.acrescimo or 0, p.frete or 0, p.desconto_global or 0, 1 if p.precisa_pintura else 0))
     pedido_id = cur.lastrowid
+    _gravar_info_producao(cur, pedido_id, p.info_producao, current_user)
+    if not vincular_pedido(conn, pedido_id) and current_user.get("role") == "comercial":
+        # Vendedor cadastrando/importando: sem vendedor reconhecido, o pedido fica com ele
+        cur.execute("UPDATE pedidos SET vendedor_usuario_id=? WHERE id=?", (current_user["id"], pedido_id))
     for item in p.itens:
         vunit = item.valor_unitario or 0.0
         if vunit == 0.0 and item.produto_id:
@@ -1579,18 +4227,40 @@ def criar_pedido(p: PedidoIn):
                 (pedido_id, (parc.forma_pagamento or ""), (parc.vencimento or ""), parc.valor or 0))
     _auto_vincular_itens(conn)
     alertas = _alertas_estoque_para_pedidos(cur, [pedido_id])
+    if p.arquivo_token:
+        try:
+            _vincular_original(conn, pedido_id, p.arquivo_token, p.arquivo_nome)
+        except Exception:
+            pass
     conn.commit()
     conn.close()
     return {"id": pedido_id, "mensagem": "Pedido criado", "alertas_estoque": alertas}
 
+def _vendedor_pode_mexer(cur, ped, id: int, current_user: dict, acao: str):
+    """Vendedor (Comercial) só edita/exclui o próprio pedido, ainda Aberto e sem produção lançada."""
+    if ped["vendedor_usuario_id"] != current_user["id"]:
+        raise HTTPException(403, "Este pedido não é seu.")
+    if (ped["status"] or "aberto") != "aberto":
+        raise HTTPException(400, f"Só é possível {acao} pedidos ainda em aberto. Peça ao Gestor.")
+    if cur.execute("SELECT 1 FROM producao_diaria WHERE pedido_numero=? LIMIT 1", (ped["numero_pedido"],)).fetchone() \
+       or cur.execute("SELECT 1 FROM pedidos_itens WHERE pedido_id=? AND COALESCE(qtd_produzida,0) > 0 LIMIT 1", (id,)).fetchone():
+        raise HTTPException(400, f"Este pedido já tem produção lançada. Peça ao Gestor para {acao}.")
+
+
 @router.put("/{id}")
-def atualizar_pedido(id: int, p: PedidoIn):
+def atualizar_pedido(id: int, p: PedidoIn, current_user: dict = Depends(get_current_user)):
     conn = get_conn()
     cur = conn.cursor()
     atual = cur.execute("SELECT * FROM pedidos WHERE id=?", (id,)).fetchone()
     if not atual:
         conn.close()
         raise HTTPException(404, "Pedido não encontrado")
+    if current_user.get("role") == "comercial":
+        try:
+            _vendedor_pode_mexer(cur, atual, id, current_user, "editar")
+        except HTTPException:
+            conn.close()
+            raise
     numero_antigo = atual["numero_pedido"]
     if not p.numero_pedido or not str(p.numero_pedido).strip():
         last = cur.execute("SELECT numero_pedido FROM pedidos WHERE numero_pedido GLOB '[0-9]*' AND id<>? ORDER BY CAST(numero_pedido AS INTEGER) DESC LIMIT 1", (id,)).fetchone()
@@ -1612,6 +4282,11 @@ def atualizar_pedido(id: int, p: PedidoIn):
         numero_pedido=?, cliente_id=?, prazo_entrega=?, vendedor=?, observacoes=?, acrescimo=?, frete=?, desconto_global=?, precisa_pintura=?
         WHERE id=?""",
         (p.numero_pedido, p.cliente_id, (p.prazo_entrega or ""), p.vendedor, p.observacoes, acrescimo or 0, frete or 0, desconto_global or 0, 1 if p.precisa_pintura else 0, id))
+    # Vendedor: se o nome mudou, refaz o vínculo; senão mantém (inclusive atribuição manual)
+    if (atual["vendedor"] or "").strip() != (p.vendedor or "").strip():
+        vincular_pedido(conn, id, forcar=True)
+    else:
+        vincular_pedido(conn, id)
 
     # Produção, pintura e movimentações de estoque se ligam ao pedido pelo NÚMERO:
     # se o número mudou, migra os vínculos para não deixar histórico órfão.
@@ -1672,6 +4347,7 @@ def atualizar_pedido(id: int, p: PedidoIn):
                 VALUES (?,?,?,?)""",
                 (id, (parc.forma_pagamento or ""), (parc.vencimento or ""), parc.valor or 0))
 
+    _gravar_info_producao(cur, id, p.info_producao, current_user)
     _auto_vincular_itens(conn)
     _recalc_status_pedido(cur, id)
     conn.commit()
@@ -1688,22 +4364,47 @@ class DespachoIn(BaseModel):
     frete_pago: Optional[float] = 0
     obs_envio: Optional[str] = ""
     data_despacho: Optional[str] = ""
+    # Endereço de entrega deste pedido (None = não mexer)
+    entrega_cep: Optional[str] = None
+    entrega_logradouro: Optional[str] = None
+    entrega_numero: Optional[str] = None
+    entrega_complemento: Optional[str] = None
+    entrega_bairro: Optional[str] = None
+    entrega_cidade: Optional[str] = None
+    entrega_uf: Optional[str] = None
+    atualizar_cadastro_cliente: Optional[bool] = False
 
 class EntregaIn(BaseModel):
     data_entrega: Optional[str] = ""
 
 @router.post("/{id}/despachar")
-def despachar_pedido(id: int, body: DespachoIn):
+def despachar_pedido(id: int, body: DespachoIn, current_user: dict = Depends(get_current_user)):
+    """Expedição lança a NF e conclui o envio por transportadora.
+    Só vale para pedido liberado pelo vendedor (Aguardando NF) ou para corrigir
+    um já enviado. O Gestor pode despachar direto um Produzido, como exceção."""
+    exigir_permissao("expedicao", "despachar", current_user)
     data_desp = (body.data_despacho or "").strip() or datetime.datetime.now().strftime("%Y-%m-%d")
     conn = get_conn()
+    ped = conn.execute("SELECT id, status FROM pedidos WHERE id=?", (id,)).fetchone()
+    if not ped:
+        conn.close()
+        raise HTTPException(404, "Pedido não encontrado")
+    permitidos = ("aguardando_nf", "enviado")
+    if current_user.get("role") == "gestor":
+        permitidos = permitidos + ("produzido",)
+    if ped["status"] not in permitidos:
+        conn.close()
+        if ped["status"] == "produzido":
+            raise HTTPException(400, "Este pedido ainda aguarda o vendedor informar a transportadora e o frete.")
+        raise HTTPException(400, "Este pedido não está liberado para despacho.")
+    if not (body.nota_fiscal or "").strip():
+        conn.close()
+        raise HTTPException(400, "Informe o número da nota fiscal.")
+    if not (body.transportadora or "").strip():
+        conn.close()
+        raise HTTPException(400, "Informe a transportadora.")
     # Bloqueia despacho se houver itens de revenda (tampas) ainda nao separados
-    pend = conn.execute("""
-        SELECT COUNT(*) FROM pedidos_itens i
-        LEFT JOIN estoque_produtos ep ON i.produto_id = ep.id
-        LEFT JOIN estoque_categorias ec ON ep.categoria_id = ec.id
-        WHERE i.pedido_id = ? AND ec.tipo = 'revenda'
-          AND (i.status IS NULL OR i.status != 'entregue')
-    """, (id,)).fetchone()[0]
+    pend = _revenda_pendente(conn, id)
     if pend > 0:
         conn.close()
         raise HTTPException(400, f"Ha {pend} item(ns) de revenda/tampa pendente(s) de separacao. Separe antes de despachar.")
@@ -1715,49 +4416,100 @@ def despachar_pedido(id: int, body: DespachoIn):
          (body.rastreio or "").strip(), int(body.volumes or 0),
          (body.previsao_entrega or "").strip(), float(body.frete or 0), float(body.frete_pago or 0),
          (body.obs_envio or "").strip(), data_desp, id))
+    if ped["status"] != "enviado":
+        conn.execute("UPDATE pedidos SET concluido_por=? WHERE id=?", (_nome_usuario(current_user), id))
+        _marcar_usuario_hist(conn, id, current_user)
+
+    campos_end = ("cep", "logradouro", "numero", "complemento", "bairro", "cidade", "uf")
+    if any(getattr(body, "entrega_" + c) is not None for c in campos_end):
+        end = {c: (getattr(body, "entrega_" + c) or "").strip() for c in campos_end}
+        end["cep"] = "".join(ch for ch in end["cep"] if ch.isdigit())
+        end["uf"] = end["uf"].upper()[:2]
+        conn.execute("""UPDATE pedidos SET entrega_cep=?, entrega_logradouro=?, entrega_numero=?,
+                        entrega_complemento=?, entrega_bairro=?, entrega_cidade=?, entrega_uf=? WHERE id=?""",
+                     (end["cep"], end["logradouro"], end["numero"], end["complemento"],
+                      end["bairro"], end["cidade"], end["uf"], id))
+        if body.atualizar_cadastro_cliente:
+            ped = conn.execute("SELECT cliente_id, numero_pedido FROM pedidos WHERE id=?", (id,)).fetchone()
+            if ped:
+                conn.execute("""UPDATE pedidos_clientes SET cep=?, logradouro=?, numero=?, complemento=?,
+                                bairro=?, cidade=?, uf=? WHERE id=?""",
+                             (end["cep"], end["logradouro"], end["numero"], end["complemento"],
+                              end["bairro"], end["cidade"], end["uf"], ped["cliente_id"]))
+                usuario = current_user.get("nome") or current_user.get("username") or "sistema"
+                conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                               VALUES (?, 'atualizar_endereco', 'pedidos_clientes', ?, ?, '', ?)""",
+                             (usuario, ped["cliente_id"],
+                              f"Endereço do cliente atualizado no despacho do pedido '{ped['numero_pedido']}'",
+                              f"{end['logradouro']}, {end['numero']} - {end['bairro']} - {end['cidade']}/{end['uf']} - CEP {end['cep']}"))
     conn.commit(); conn.close()
     return {"mensagem": "Pedido despachado", "status": "enviado"}
 
 @router.post("/{id}/confirmar-entrega")
-def confirmar_entrega(id: int, body: EntregaIn):
+def confirmar_entrega(id: int, body: EntregaIn, current_user: dict = Depends(get_current_user)):
+    exigir_permissao("expedicao", "despachar", current_user)
     data_ent = (body.data_entrega or "").strip() or datetime.datetime.now().strftime("%Y-%m-%d")
     conn = get_conn()
+    ped = conn.execute("SELECT status FROM pedidos WHERE id=?", (id,)).fetchone()
+    if not ped:
+        conn.close()
+        raise HTTPException(404, "Pedido não encontrado")
+    if ped["status"] != "enviado" and current_user.get("role") != "gestor":
+        conn.close()
+        raise HTTPException(400, "Só pedidos enviados podem ser confirmados como entregues.")
     conn.execute("UPDATE pedidos SET status='entregue', data_entrega=? WHERE id=?", (data_ent, id))
+    _marcar_usuario_hist(conn, id, current_user)
     conn.execute("UPDATE pedidos_itens SET status='entregue' WHERE pedido_id=?", (id,))
     conn.commit(); conn.close()
     return {"mensagem": "Entrega confirmada", "status": "entregue"}
 
 @router.post("/{id}/desfazer-despacho")
 def desfazer_despacho(id: int, current_user: dict = Depends(get_current_user)):
-    """Desfaz o despacho de um pedido 'enviado', limpando os dados de envio e
-    voltando o status para 'produzido' — o pedido reaparece na fila de
-    expedição como 'a despachar', pronto pra ser reenviado."""
+    """Desfaz a conclusão feita pela Expedição:
+    - enviado  → volta para Aguardando NF (mantém transportadora/frete do vendedor);
+    - retirado → volta para Aguardando retirada.
+    Pedidos despachados antes do fluxo novo (sem frete definido pelo vendedor)
+    voltam para Produzido, como era antes."""
+    exigir_permissao("expedicao", "desfazer", current_user)
     conn = get_conn()
-    ped = conn.execute("SELECT id, status, numero_pedido FROM pedidos WHERE id=?", (id,)).fetchone()
+    ped = conn.execute("SELECT id, status, numero_pedido, envio_definido_em FROM pedidos WHERE id=?", (id,)).fetchone()
     if not ped:
         conn.close()
         raise HTTPException(404, "Pedido não encontrado")
-    if ped["status"] != "enviado":
+    if ped["status"] not in ("enviado", "retirado"):
         conn.close()
-        raise HTTPException(400, "Só é possível desfazer o envio de pedidos com status 'enviado'")
-    conn.execute("""UPDATE pedidos SET status='produzido', transportadora=NULL, nota_fiscal=NULL,
-                    rastreio=NULL, volumes=NULL, frete=0, frete_pago=0, obs_envio=NULL,
-                    data_despacho=NULL, previsao_entrega=NULL WHERE id=?""", (id,))
-    usuario = current_user.get("nome") or current_user.get("username") or "sistema"
+        raise HTTPException(400, "Só é possível desfazer pedidos enviados ou retirados.")
+    if ped["status"] == "retirado":
+        novo = "aguardando_retirada"
+        conn.execute("""UPDATE pedidos SET status=?, nota_fiscal=NULL, volumes=NULL, obs_envio=NULL,
+                        data_despacho=NULL, concluido_por=NULL WHERE id=?""", (novo, id))
+    elif ped["envio_definido_em"]:
+        novo = "aguardando_nf"
+        conn.execute("""UPDATE pedidos SET status=?, nota_fiscal=NULL, rastreio=NULL, volumes=NULL,
+                        frete_pago=0, obs_envio=NULL, data_despacho=NULL, concluido_por=NULL WHERE id=?""", (novo, id))
+    else:
+        novo = "produzido"
+        conn.execute("""UPDATE pedidos SET status=?, transportadora=NULL, nota_fiscal=NULL,
+                        rastreio=NULL, volumes=NULL, frete=0, frete_pago=0, obs_envio=NULL,
+                        data_despacho=NULL, previsao_entrega=NULL, concluido_por=NULL WHERE id=?""", (novo, id))
+    _marcar_usuario_hist(conn, id, current_user)
     conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
-                   VALUES (?, 'desfazer_despacho', 'pedidos', ?, ?, 'enviado', 'produzido')""",
-                (usuario, id, f"Envio desfeito do pedido '{ped['numero_pedido']}'"))
+                   VALUES (?, 'desfazer_despacho', 'pedidos', ?, ?, ?, ?)""",
+                (_nome_usuario(current_user), id, f"Conclusão desfeita do pedido '{ped['numero_pedido']}'", ped["status"], novo))
     conn.commit()
     conn.close()
-    return {"mensagem": "Envio desfeito, pedido voltou para a fila de expedição", "status": "produzido"}
+    return {"mensagem": "Desfeito — o pedido voltou para a fila da Expedição", "status": novo}
 
 @router.put("/{id}/status")
-def atualizar_status_pedido(id: int, body: StatusItemIn):
-    validos = ["aberto", "em_producao", "produzido", "enviado", "entregue"]
+def atualizar_status_pedido(id: int, body: StatusItemIn, current_user: dict = Depends(get_current_user)):
+    validos = STATUS_VALIDOS_PEDIDO
     if body.status not in validos:
         raise HTTPException(400, f"Status inválido. Use: {validos}")
+    if body.status in STATUS_LIBERADOS + STATUS_CONCLUIDOS:
+        exigir_gestor(current_user)
     conn = get_conn()
     conn.execute("UPDATE pedidos SET status=? WHERE id=?", (body.status, id))
+    _marcar_usuario_hist(conn, id, current_user)
     conn.commit()
     conn.close()
     return {"mensagem": "Status atualizado"}
@@ -1766,17 +4518,35 @@ def atualizar_status_pedido(id: int, body: StatusItemIn):
 def deletar_pedido(id: int, current_user = Depends(get_current_user)):
     conn = get_conn()
     try:
-        # 1. Verificar permissão
-        if not verificar_permissao("pedidos", "deletar", current_user):
-            raise HTTPException(403, "Você não tem permissão para excluir pedidos.")
-
         cur = conn.cursor()
-        
-        # 2. Buscar o número do pedido para o histórico do estoque
-        ped = cur.execute("SELECT numero_pedido FROM pedidos WHERE id=?", (id,)).fetchone()
+
+        # 1. Buscar o pedido (número para o histórico do estoque)
+        ped = cur.execute("SELECT numero_pedido, status, vendedor_usuario_id FROM pedidos WHERE id=?", (id,)).fetchone()
         if not ped:
             raise HTTPException(404, "Pedido não encontrado")
         numero_pedido = ped["numero_pedido"]
+
+        # 2. Permissão: quem tem "excluir pedidos" exclui; o vendedor (Comercial ou marcado
+        #    "Também é vendedor") exclui o PRÓPRIO pedido em aberto sem precisar dela.
+        tem_perm = current_user.get("role") == "gestor" or verificar_permissao("pedidos", "deletar", current_user)
+        modo_vendedor = current_user.get("role") == "comercial" or (not tem_perm and vendedor_dono(current_user, ped))
+        if not tem_perm and not modo_vendedor:
+            raise HTTPException(403, "Você não tem permissão para excluir pedidos.")
+
+        # Vendedor: só o próprio pedido, ainda Aberto e sem produção lançada.
+        if modo_vendedor:
+            if ped["vendedor_usuario_id"] != current_user["id"]:
+                raise HTTPException(403, "Este pedido não é seu.")
+            eh_entrega_estoque = cur.execute("SELECT COALESCE(origem_estoque_cliente,0) FROM pedidos WHERE id=?", (id,)).fetchone()[0]
+            if eh_entrega_estoque:
+                if ped["status"] != "produzido":
+                    raise HTTPException(400, "Esta entrega já foi liberada para a Expedição. Volte o envio antes de excluir.")
+            elif (ped["status"] or "aberto") != "aberto":
+                raise HTTPException(400, "Só é possível excluir pedidos ainda em aberto. Peça ao Gestor.")
+            if not eh_entrega_estoque and (
+                    cur.execute("SELECT 1 FROM producao_diaria WHERE pedido_numero=? LIMIT 1", (numero_pedido,)).fetchone()
+                    or cur.execute("SELECT 1 FROM pedidos_itens WHERE pedido_id=? AND COALESCE(qtd_produzida,0) > 0 LIMIT 1", (id,)).fetchone()):
+                raise HTTPException(400, "Este pedido já tem produção lançada. Peça ao Gestor para excluir.")
 
         # 3. Excluir lançamentos de produção vinculados a este pedido (pelo número),
         # revertendo a baixa/sobra/perda de estoque de cada um. Sem isso, o produto
@@ -1787,7 +4557,7 @@ def deletar_pedido(id: int, current_user = Depends(get_current_user)):
         ).fetchall()
         for lanc in lancamentos:
             lanc_id = lanc["id"]
-            _reverter_estoque_producao(cur, lanc_id)
+            _reverter_estoque_producao(cur, lanc_id, _nome_usuario(current_user), f"excluído junto com o pedido {numero_pedido}")
             cur.execute("DELETE FROM producao_diaria_itens WHERE producao_diaria_id = ?", (lanc_id,))
             cur.execute("DELETE FROM producao_diaria WHERE id = ?", (lanc_id,))
 
@@ -1838,9 +4608,45 @@ def deletar_pedido(id: int, current_user = Depends(get_current_user)):
                        (SELECT id FROM pedidos_itens WHERE pedido_id=?)""", (id,))
         cur.execute("DELETE FROM pedidos_parcelas WHERE pedido_id=?", (id,))
         cur.execute("DELETE FROM pedidos_itens WHERE pedido_id=?", (id,))
+        cur.execute("DELETE FROM pedidos_status_hist WHERE pedido_id=?", (id,))
+        cur.execute("DELETE FROM pedidos_volume_itens WHERE volume_id IN (SELECT id FROM pedidos_volumes WHERE pedido_id=?)", (id,))
+        cur.execute("DELETE FROM pedidos_volumes WHERE pedido_id=?", (id,))
+        _orig = cur.execute("SELECT arquivo_original FROM pedidos WHERE id=?", (id,)).fetchone()
+        if _orig and _orig["arquivo_original"]:
+            try:
+                os.remove(os.path.join(_pasta_originais(), os.path.basename(_orig["arquivo_original"])))
+            except OSError:
+                pass
+        for _r in cur.execute("SELECT nf_arquivo FROM pedidos_remessas WHERE pedido_id=? AND nf_arquivo IS NOT NULL", (id,)).fetchall():
+            try:
+                os.remove(os.path.join(_pasta_nf(), os.path.basename(_r["nf_arquivo"])))
+            except OSError:
+                pass
+        cur.execute("DELETE FROM pedidos_remessa_itens WHERE remessa_id IN (SELECT id FROM pedidos_remessas WHERE pedido_id=?)", (id,))
+        cur.execute("DELETE FROM pedidos_remessas WHERE pedido_id=?", (id,))
+        # Estoque do cliente: entrega excluída devolve o saldo; pedido de origem excluído tira a entrada
+        if cur.execute("SELECT 1 FROM estoque_cliente_mov WHERE pedido_id=? AND tipo='entrada' LIMIT 1", (id,)).fetchone():
+            neg = cur.execute("""
+                SELECT m.descricao FROM estoque_cliente_mov m
+                WHERE m.cliente_id = (SELECT cliente_id FROM pedidos WHERE id=?)
+                GROUP BY m.cliente_id, COALESCE(m.produto_id,0), m.descricao
+                HAVING SUM(CASE WHEN m.pedido_id = ? AND m.tipo = 'entrada' THEN 0 ELSE m.quantidade END) < 0
+            """, (id, id)).fetchone()
+            if neg:
+                raise HTTPException(400, f"Não dá para excluir: parte deste estoque ({neg['descricao']}) já foi entregue ao cliente.")
+        cur.execute("DELETE FROM estoque_cliente_mov WHERE pedido_id=?", (id,))
+        nf_pdf = cur.execute("SELECT nf_arquivo FROM pedidos WHERE id=?", (id,)).fetchone()
         cur.execute("DELETE FROM pedidos WHERE id=?", (id,))
+        cur.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'excluir_pedido', 'pedidos', ?, ?, ?, '')""",
+                    (_nome_usuario(current_user), id, f"Pedido '{numero_pedido}' excluído", ped["status"] or ""))
         
         conn.commit()
+        if nf_pdf and nf_pdf["nf_arquivo"]:
+            try:
+                os.remove(os.path.join(_pasta_nf(), os.path.basename(nf_pdf["nf_arquivo"])))
+            except OSError:
+                pass
     finally:
         conn.close()
     return {"mensagem": "Pedido removido"}

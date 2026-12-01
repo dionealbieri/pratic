@@ -1043,7 +1043,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('gestor', 'producao', 'comercial', 'estoque')),
+            role TEXT NOT NULL CHECK(role IN ('gestor', 'producao', 'comercial', 'estoque', 'expedicao')),
             nome TEXT NOT NULL,
             ativo INTEGER DEFAULT 1,
             deve_alterar_senha INTEGER DEFAULT 1,
@@ -1474,6 +1474,7 @@ def init_db():
         ("perm_producao", "dashboard,producao,premiacao,pintura,colaboradores,maquinas,epi,relatorios", "Permissões do perfil Produção"),
         ("perm_comercial", "dashboard,pedidos,relatorios", "Permissões do perfil Comercial"),
         ("perm_estoque", "dashboard,estoque,consumo-medio,relatorios,estoque_mobile", "Permissões do perfil Estoque"),
+        ("perm_expedicao", "dashboard,pedidos", "Permissões do perfil Expedição"),
         ("chat_p2p_permitido", "0", "Permitir chat 1:1 privado entre colaboradores"),
         ("exigir_pedido_producao_perfis", "", "Perfis que são obrigados a informar número do pedido em todo lançamento de Produção Diária (lista separada por vírgula, ex: producao,comercial)"),
     ]
@@ -1519,7 +1520,376 @@ def init_db():
     _juntar_itens_divididos(conn, 2)
     _normalizar_progresso_itens(conn)
     conn.commit()
+    _migrar_expedicao_e_vendedores(conn)
+    conn.commit()
+    _migrar_fluxo_expedicao(conn)
+    conn.commit()
+    _migrar_transportadoras(conn)
+    _migrar_volumes(conn)
+    _migrar_estoque_cliente(conn)
+    _migrar_nf_arquivo(conn)
+    _migrar_remessas(conn)
+    _migrar_autorizacao_frete(conn)
+    _corrigir_revenda_marcada_entregue(conn)
+    _migrar_arquivo_original(conn)
+    _migrar_programacao(conn)
+    _migrar_epi_ca(conn)
+    _migrar_cadastro_colaborador(conn)
+    _migrar_nf_chave(conn)
+    conn.commit()
     conn.close()
+
+
+def _migrar_autorizacao_frete(conn):
+    """Frete por transportadora só vai para a Expedição depois que o cliente autoriza a cotação.
+    Enquanto isso o pedido fica 'produzido' com a cotação gravada (cotacao_enviada_em);
+    a remessa parcial fica com status 'aguardando_cliente'."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    for col in ("cotacao_enviada_em", "cotacao_enviada_por", "cotacao_autorizada_em", "cotacao_autorizada_por"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {col} TEXT")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos_remessas)").fetchall()]
+    for col in ("cotacao_autorizada_em", "cotacao_autorizada_por"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pedidos_remessas ADD COLUMN {col} TEXT")
+    conn.commit()
+
+
+def _migrar_remessas(conn):
+    """Envio parcial: um pedido pode sair em várias remessas, cada uma com seus itens/quantidades,
+    frete, NF e PDF da nota. O saldo que falta segue o fluxo normal do pedido."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pedidos_remessas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pedido_id INTEGER NOT NULL,
+            numero INTEGER NOT NULL,
+            modo TEXT NOT NULL,                 -- transportadora | retirada
+            status TEXT NOT NULL,               -- aguardando_nf | aguardando_retirada | enviado | retirado | cancelada
+            transportadora TEXT, frete REAL DEFAULT 0, previsao_entrega TEXT, retirada_prevista TEXT,
+            obs_vendedor TEXT, nota_fiscal TEXT, rastreio TEXT, volumes INTEGER DEFAULT 0,
+            data_despacho TEXT, obs_envio TEXT,
+            nf_arquivo TEXT, nf_arquivo_nome TEXT, nf_arquivo_em TEXT, nf_arquivo_por TEXT,
+            criado_por TEXT, criado_em TEXT DEFAULT (datetime('now','localtime')),
+            concluido_por TEXT, concluido_em TEXT,
+            status_desde TEXT DEFAULT (datetime('now','localtime'))
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pedidos_remessa_itens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            remessa_id INTEGER NOT NULL,
+            pedido_item_id INTEGER NOT NULL,
+            quantidade REAL NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_remessas_pedido ON pedidos_remessas(pedido_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_remessas_status ON pedidos_remessas(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_remessa_itens ON pedidos_remessa_itens(remessa_id)")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    if "concluido_por_remessas" not in cols:
+        conn.execute("ALTER TABLE pedidos ADD COLUMN concluido_por_remessas INTEGER DEFAULT 0")
+    conn.commit()
+
+
+def _migrar_nf_arquivo(conn):
+    """PDF da nota fiscal anexado pela Expedição (o arquivo fica na pasta banco/notas_fiscais)."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    for col in ("nf_arquivo", "nf_arquivo_nome", "nf_arquivo_em", "nf_arquivo_por"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {col} TEXT")
+    conn.commit()
+
+
+def _migrar_estoque_cliente(conn):
+    """Estoque do cliente (copo personalizado guardado para o cliente):
+    - pedidos.para_estoque_cliente: pedido produzido para ficar no estoque do cliente;
+      ao terminar a produção vira 'em_estoque' e a quantidade entra no estoque do cliente;
+    - pedidos.origem_estoque_cliente: pedido de ENTREGA tirado do estoque do cliente;
+    - estoque_cliente_mov: razão de entradas/saídas (quantidade com sinal: + entra, - sai)."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    if "para_estoque_cliente" not in cols:
+        conn.execute("ALTER TABLE pedidos ADD COLUMN para_estoque_cliente INTEGER DEFAULT 0")
+    if "origem_estoque_cliente" not in cols:
+        conn.execute("ALTER TABLE pedidos ADD COLUMN origem_estoque_cliente INTEGER DEFAULT 0")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS estoque_cliente_mov (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cliente_id INTEGER NOT NULL,
+            produto_id INTEGER,
+            descricao TEXT NOT NULL,
+            tipo TEXT NOT NULL,              -- entrada | entrega | baixa | ajuste
+            quantidade REAL NOT NULL,        -- com sinal: + entra, - sai
+            valor_unitario REAL DEFAULT 0,
+            pedido_id INTEGER,               -- pedido de origem (entrada) ou de entrega (saída)
+            pedido_item_id INTEGER,
+            usuario TEXT,
+            observacao TEXT,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        )
+    """)
+    cols_ec = [r[1] for r in conn.execute("PRAGMA table_info(estoque_cliente_mov)").fetchall()]
+    if "vendedor_usuario_id" not in cols_ec:
+        # vendedor responsável por um saldo lançado à mão (cliente que ainda não tem pedido com ele)
+        conn.execute("ALTER TABLE estoque_cliente_mov ADD COLUMN vendedor_usuario_id INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_estcli_cliente ON estoque_cliente_mov(cliente_id)")
+    # Vendedor responsável pelo estoque do cliente (escolhido pelo gestor; vale mais que o do último pedido)
+    conn.execute("""CREATE TABLE IF NOT EXISTS estoque_cliente_vendedor (
+        cliente_id INTEGER PRIMARY KEY,
+        vendedor_usuario_id INTEGER,
+        alterado_por TEXT,
+        alterado_em TEXT DEFAULT (datetime('now','localtime')))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_estcli_pedido ON estoque_cliente_mov(pedido_id)")
+    conn.commit()
+
+
+def _migrar_volumes(conn):
+    """Dados para cotação de frete:
+    - estoque_produtos.embalagem_qtd: unidades por caixa (as medidas/peso do produto são da caixa fechada);
+    - pedidos_volumes: caixas lançadas à mão (revenda ou caixa diferente do cadastro).
+      Se o lançamento estiver ligado a um item, substitui o cálculo automático daquele item."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(estoque_produtos)").fetchall()]
+    if "embalagem_qtd" not in cols:
+        conn.execute("ALTER TABLE estoque_produtos ADD COLUMN embalagem_qtd REAL DEFAULT 0")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pedidos_volumes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pedido_id INTEGER NOT NULL,
+            pedido_item_id INTEGER,
+            descricao TEXT,
+            qtd_caixas REAL DEFAULT 1,
+            comprimento REAL DEFAULT 0,
+            largura REAL DEFAULT 0,
+            altura REAL DEFAULT 0,
+            peso_caixa REAL DEFAULT 0,
+            usuario TEXT,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pedidos_volumes_pedido ON pedidos_volumes(pedido_id)")
+    # Uma caixa lançada à mão pode levar VÁRIOS itens juntos (ex.: 100 tampas de cada modelo numa caixa só)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pedidos_volume_itens (
+            volume_id INTEGER NOT NULL,
+            pedido_item_id INTEGER NOT NULL,
+            PRIMARY KEY (volume_id, pedido_item_id)
+        )
+    """)
+    # Pedido produzido mas com revenda ainda por separar: fica bloqueado para o vendedor.
+    # A flag marca o bloqueio para gerar o aviso "liberado" quando a revenda for separada.
+    cols_ped = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    if "revenda_bloqueado" not in cols_ped:
+        conn.execute("ALTER TABLE pedidos ADD COLUMN revenda_bloqueado INTEGER DEFAULT 0")
+    conn.commit()
+
+
+def _migrar_transportadoras(conn):
+    """Cadastro de transportadoras. Na primeira vez, importa os nomes já usados
+    nos pedidos (sem diferenciar maiúsculas/espaços) para o cadastro."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS transportadoras (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            cnpj TEXT,
+            telefone TEXT,
+            contato TEXT,
+            email TEXT,
+            site_rastreio TEXT,
+            observacoes TEXT,
+            ativo INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT (datetime('now','localtime'))
+        )
+    """)
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_transportadoras_nome ON transportadoras(nome COLLATE NOCASE)")
+    # Cliente para quem a empresa produz e deixa estoque (exceção) — só esses entram
+    # em "Estoque dos meus clientes" no portal do vendedor.
+    cols_cli = [r[1] for r in conn.execute("PRAGMA table_info(pedidos_clientes)").fetchall()]
+    if "estoque_programado" not in cols_cli:
+        conn.execute("ALTER TABLE pedidos_clientes ADD COLUMN estoque_programado INTEGER DEFAULT 0")
+    conn.execute("""CREATE TABLE IF NOT EXISTS sistema_migracoes (
+        chave TEXT PRIMARY KEY, aplicada_em TEXT DEFAULT (datetime('now','localtime')))""")
+    chave = "transportadoras_importar_nomes_v1"
+    if conn.execute("SELECT 1 FROM sistema_migracoes WHERE chave=?", (chave,)).fetchone():
+        return
+    import re
+    vistos = set()
+    rows = conn.execute("""SELECT transportadora, COUNT(*) n FROM pedidos
+                           WHERE transportadora IS NOT NULL AND TRIM(transportadora) != ''
+                           GROUP BY transportadora ORDER BY n DESC""").fetchall()
+    for r in rows:
+        nome = re.sub(r"\s+", " ", r["transportadora"]).strip()
+        chave_nome = nome.upper()
+        if not nome or chave_nome in vistos or chave_nome == "RETIRADA PELO CLIENTE":
+            continue
+        vistos.add(chave_nome)
+        conn.execute("INSERT OR IGNORE INTO transportadoras (nome) VALUES (?)", (nome,))
+    # Padroniza a grafia nos pedidos (ex.: 'BRASPRESS ' e 'braspress' viram 'Braspress'),
+    # para os relatórios contarem como a mesma transportadora.
+    for t in conn.execute("SELECT nome FROM transportadoras").fetchall():
+        conn.execute("""UPDATE pedidos SET transportadora = ?
+                        WHERE transportadora IS NOT NULL AND UPPER(TRIM(transportadora)) = UPPER(?)
+                          AND transportadora != ?""", (t["nome"], t["nome"], t["nome"]))
+    conn.execute("INSERT OR IGNORE INTO sistema_migracoes (chave) VALUES (?)", (chave,))
+
+
+def _migrar_fluxo_expedicao(conn):
+    """Fase 2 — fluxo Produzido → (vendedor) → Aguardando NF / Aguardando retirada
+    → (expedição) → Enviado / Retirado. Idempotente.
+
+    - pedidos.status_desde: quando o pedido entrou no status atual (dias parados).
+    - pedidos_status_hist: histórico de cada mudança de status (alimenta os avisos
+      do vendedor e, depois, o painel do gestor).
+    - Gatilhos no banco mantêm os dois atualizados em QUALQUER mudança de status,
+      venha de onde vier (produção, despacho, edição...).
+    - Pedidos que já existiam começam a contar a partir da atualização.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    novas = [
+        ("status_desde", "TEXT"),
+        ("retirada_prevista", "TEXT"),
+        ("obs_vendedor", "TEXT"),
+        ("envio_definido_em", "TEXT"),
+        ("envio_definido_por", "TEXT"),
+        ("concluido_por", "TEXT"),
+    ]
+    for c, t in novas:
+        if c not in cols:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {c} {t}")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pedidos_status_hist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pedido_id INTEGER NOT NULL,
+            status_anterior TEXT,
+            status TEXT,
+            usuario TEXT,
+            em TEXT DEFAULT (datetime('now','localtime'))
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_status_hist_pedido ON pedidos_status_hist(pedido_id, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_status_hist_em ON pedidos_status_hist(em)")
+
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_pedidos_status_upd
+        AFTER UPDATE OF status ON pedidos
+        WHEN COALESCE(OLD.status, '') <> COALESCE(NEW.status, '')
+        BEGIN
+            UPDATE pedidos SET status_desde = datetime('now','localtime') WHERE id = NEW.id;
+            INSERT INTO pedidos_status_hist (pedido_id, status_anterior, status)
+            VALUES (NEW.id, OLD.status, NEW.status);
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_pedidos_status_ins
+        AFTER INSERT ON pedidos
+        BEGIN
+            UPDATE pedidos SET status_desde = datetime('now','localtime')
+            WHERE id = NEW.id AND status_desde IS NULL;
+        END
+    """)
+    conn.execute("UPDATE pedidos SET status_desde = datetime('now','localtime') WHERE status_desde IS NULL")
+
+    cols_usr = [r[1] for r in conn.execute("PRAGMA table_info(usuarios)").fetchall()]
+    if "meus_pedidos_visto_em" not in cols_usr:
+        conn.execute("ALTER TABLE usuarios ADD COLUMN meus_pedidos_visto_em TEXT")
+    conn.commit()
+
+
+def _migrar_expedicao_e_vendedores(conn):
+    """Fase 1 — perfil Expedição e vínculo pedido ↔ vendedor. Idempotente.
+
+    1. usuarios.vendedor_nomes: nomes extras com que o vendedor aparece no PDF.
+    2. CHECK de usuarios.role passa a aceitar 'expedicao' (SQLite não altera CHECK:
+       a tabela é recriada com os mesmos dados).
+    3. pedidos.vendedor_usuario_id: usuário vendedor do pedido.
+    4. Permissões iniciais do módulo Expedição (uma única vez): quem hoje pode
+       editar pedidos continua podendo despachar, para nada parar no dia da
+       atualização. O Gestor ajusta depois no Controle de Acesso.
+    5. Vincula os pedidos que ainda não têm vendedor.
+    """
+    import re
+
+    # 1) vendedor_nomes
+    cols_usr = [r[1] for r in conn.execute("PRAGMA table_info(usuarios)").fetchall()]
+    if "vendedor_nomes" not in cols_usr:
+        conn.execute("ALTER TABLE usuarios ADD COLUMN vendedor_nomes TEXT DEFAULT ''")
+        conn.commit()
+    # "Também é vendedor": qualquer perfil (Gestor, Expedição...) pode vender e ter os próprios pedidos
+    if "tambem_vendedor" not in cols_usr:
+        conn.execute("ALTER TABLE usuarios ADD COLUMN tambem_vendedor INTEGER DEFAULT 0")
+        conn.commit()
+
+    # 2) CHECK do role
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='usuarios'"
+    ).fetchone()
+    sql_atual = (row[0] if row else "") or ""
+    if sql_atual and "'expedicao'" not in sql_atual and re.search(r"CHECK\s*\(\s*role\s+IN", sql_atual, re.I):
+        novo_sql = re.sub(
+            r"CHECK\s*\(\s*role\s+IN\s*\([^)]*\)\s*\)",
+            "CHECK(role IN ('gestor', 'producao', 'comercial', 'estoque', 'expedicao'))",
+            sql_atual, count=1, flags=re.I)
+        novo_sql = re.sub(
+            r"CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?[\"`\[]?usuarios[\"`\]]?",
+            "CREATE TABLE usuarios__novo", novo_sql, count=1, flags=re.I)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(usuarios)").fetchall()]
+        lista = ", ".join(f'"{c}"' for c in cols)
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN")
+            conn.execute("DROP TABLE IF EXISTS usuarios__novo")
+            conn.execute(novo_sql)
+            conn.execute(f"INSERT INTO usuarios__novo ({lista}) SELECT {lista} FROM usuarios")
+            conn.execute("DROP TABLE usuarios")
+            conn.execute("ALTER TABLE usuarios__novo RENAME TO usuarios")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+    # 3) vendedor_usuario_id
+    cols_ped = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    if "vendedor_usuario_id" not in cols_ped:
+        conn.execute("ALTER TABLE pedidos ADD COLUMN vendedor_usuario_id INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pedidos_vendedor_usuario ON pedidos(vendedor_usuario_id)")
+
+    # Endereço de entrega do pedido (pode ser diferente do cadastro do cliente)
+    cols_ped = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    for _c in ("entrega_cep", "entrega_logradouro", "entrega_numero", "entrega_complemento",
+               "entrega_bairro", "entrega_cidade", "entrega_uf"):
+        if _c not in cols_ped:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {_c} TEXT")
+
+    conn.execute(
+        "INSERT OR IGNORE INTO configuracoes (chave, valor, descricao) VALUES (?, ?, ?)",
+        ("perm_expedicao", "dashboard,pedidos", "Permissões do perfil Expedição"))
+
+    # 4) permissões iniciais do módulo Expedição (uma vez)
+    conn.execute("""CREATE TABLE IF NOT EXISTS sistema_migracoes (
+        chave TEXT PRIMARY KEY, aplicada_em TEXT DEFAULT (datetime('now','localtime')))""")
+    chave_mig = "expedicao_permissoes_iniciais_v1"
+    if not conn.execute("SELECT 1 FROM sistema_migracoes WHERE chave=?", (chave_mig,)).fetchone():
+        quem_edita = conn.execute(
+            "SELECT DISTINCT usuario_id FROM usuario_permissoes "
+            "WHERE modulo='pedidos' AND acao='editar' AND permitido=1"
+        ).fetchall()
+        for r in quem_edita:
+            for acao in ("ver", "despachar", "desfazer"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO usuario_permissoes (usuario_id, modulo, acao, permitido) "
+                    "VALUES (?, 'expedicao', ?, 1)", (r["usuario_id"], acao))
+        conn.execute("INSERT OR IGNORE INTO sistema_migracoes (chave) VALUES (?)", (chave_mig,))
+    conn.commit()
+
+    # 5) vínculo automático dos pedidos sem vendedor
+    try:
+        from vendedores import vincular_pedidos_sem_vendedor
+        vincular_pedidos_sem_vendedor(conn)
+        conn.commit()
+    except Exception as e:
+        print("Aviso: vínculo de vendedores não executado:", e)
 
 def seed_data():
     conn = get_conn()
@@ -1679,3 +2049,153 @@ def seed_data():
 
     conn.commit()
     conn.close()
+
+
+def _corrigir_revenda_marcada_entregue(conn):
+    """Correção (uma vez): pedido só de revenda que foi para 'Entregue' sozinho ao separar as tampas
+    (a separação marca o item como 'entregue' e o recálculo achava que o pedido tinha sido entregue).
+    Volta para 'Produzido' os que não têm saída registrada (sem NF, sem data de despacho/entrega)."""
+    if conn.execute("SELECT 1 FROM configuracoes WHERE chave='fix_revenda_entregue_v1'").fetchone():
+        return
+    try:
+        ids = [r[0] for r in conn.execute("""
+            SELECT p.id FROM pedidos p
+            WHERE p.status = 'entregue'
+              AND COALESCE(p.nota_fiscal,'') = '' AND COALESCE(p.data_despacho,'') = '' AND COALESCE(p.data_entrega,'') = ''
+              AND EXISTS (SELECT 1 FROM pedidos_itens i WHERE i.pedido_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM pedidos_itens i
+                              LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
+                              LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
+                              WHERE i.pedido_id = p.id AND (ec.tipo IS NULL OR ec.tipo != 'revenda'))
+        """).fetchall()]
+        for pid in ids:
+            conn.execute("UPDATE pedidos SET status='produzido' WHERE id=?", (pid,))
+        conn.execute("INSERT OR REPLACE INTO configuracoes (chave, valor, descricao) VALUES ('fix_revenda_entregue_v1', ?, 'Correção aplicada: pedidos só de revenda que viraram Entregue ao separar')",
+                     (str(len(ids)),))
+        conn.commit()
+    except Exception:
+        pass
+
+
+def _migrar_arquivo_original(conn):
+    """Arquivo ORIGINAL do pedido importado (o PDF do sistema de vendas): o botão PDF abre ele,
+    cópia perfeita, em vez de remontar o pedido com os dados do cadastro."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    for col in ("arquivo_original", "arquivo_original_nome", "cotacao_numero"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {col} TEXT")
+    # Nº da cotação da transportadora também na remessa (envio parcial)
+    cols_r = [r[1] for r in conn.execute("PRAGMA table_info(pedidos_remessas)").fetchall()]
+    if cols_r and "cotacao_numero" not in cols_r:
+        conn.execute("ALTER TABLE pedidos_remessas ADD COLUMN cotacao_numero TEXT")
+    # Tipo do volume lançado à mão: caixa, saco, envelope, pacote ou fardo
+    cols_v = [r[1] for r in conn.execute("PRAGMA table_info(pedidos_volumes)").fetchall()]
+    if cols_v and "tipo" not in cols_v:
+        conn.execute("ALTER TABLE pedidos_volumes ADD COLUMN tipo TEXT DEFAULT 'caixa'")
+    conn.commit()
+
+
+def _migrar_programacao(conn):
+    """Programação da Produção (fila por prioridade e urgência) + ficha frente e verso.
+    Tudo começa DESLIGADO para os setores (programacao_liberada = 0): só o gestor usa
+    enquanto testa."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
+    novas = {
+        # Informações do vendedor para a produção (saem na ficha impressa)
+        "info_cor_impressao": "TEXT", "info_marca": "TEXT", "info_arte_modo": "TEXT",
+        "info_arte_ref": "TEXT", "info_observacao": "TEXT",
+        "info_atualizado_por": "TEXT", "info_atualizado_em": "TEXT",
+        # Verso da ficha: a arte (PDF ou imagem) + prévia em PNG quando é PDF
+        "arte_arquivo": "TEXT", "arte_arquivo_nome": "TEXT", "arte_previa": "TEXT",
+        # Pagamento: só comercial e gestor veem (não sai na ficha)
+        "pag_condicao": "TEXT", "pag_valor_pago": "REAL", "pag_data": "TEXT", "pag_observacao": "TEXT",
+        # Prioridade: o vendedor pede com motivo, só o gestor aprova
+        "prioridade_status": "TEXT", "prioridade_motivo": "TEXT",
+        "prioridade_pedida_por": "TEXT", "prioridade_pedida_em": "TEXT",
+        "prioridade_decidida_por": "TEXT", "prioridade_decidida_em": "TEXT",
+        "prioridade_obs_gestor": "TEXT",
+    }
+    for col, tipo in novas.items():
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {col} {tipo}")
+    # Várias artes por pedido (cada arquivo; PDF com várias páginas vira várias imagens).
+    # As colunas arte_* do pedido continuam espelhando a 1ª arte (compatibilidade).
+    conn.execute("""CREATE TABLE IF NOT EXISTS pedidos_artes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pedido_id INTEGER NOT NULL,
+        arquivo TEXT NOT NULL,
+        nome TEXT,
+        paginas_json TEXT,          -- [{"img": "...png", "w": 1200, "h": 1700}, ...] (gerado na 1ª vez)
+        criado_por TEXT,
+        criado_em TEXT DEFAULT (datetime('now','localtime')))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pedidos_artes_ped ON pedidos_artes(pedido_id)")
+    conn.execute("""INSERT INTO pedidos_artes (pedido_id, arquivo, nome)
+                    SELECT p.id, p.arte_arquivo, p.arte_arquivo_nome FROM pedidos p
+                    WHERE p.arte_arquivo IS NOT NULL AND p.arte_arquivo <> ''
+                      AND NOT EXISTS (SELECT 1 FROM pedidos_artes a WHERE a.pedido_id = p.id)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS programacao_ordem (
+        data TEXT NOT NULL, pedido_id INTEGER NOT NULL, posicao INTEGER NOT NULL,
+        PRIMARY KEY (data, pedido_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS programacao_confirmada (
+        data TEXT PRIMARY KEY, confirmado_por TEXT, confirmado_em TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS programacao_pulos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, pedido_id INTEGER NOT NULL,
+        motivo TEXT, usuario TEXT, criado_em TEXT DEFAULT (datetime('now','localtime')))""")
+    for chave, valor, desc in (
+        ("programacao_liberada", "0", "Programação da Produção liberada para os setores (0 = só o gestor, em teste)"),
+        ("urgencia_dias", "3", "Pedido fica URGENTE quando faltam até N dias para o prazo"),
+        ("prioridade_limite", "3", "Máximo de pedidos com prioridade aprovada ao mesmo tempo"),
+    ):
+        conn.execute("INSERT OR IGNORE INTO configuracoes (chave, valor, descricao) VALUES (?, ?, ?)", (chave, valor, desc))
+    conn.commit()
+
+
+def _migrar_epi_ca(conn):
+    """Nº do CA (Certificado de Aprovação) do EPI, para a ficha de controle de EPI."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(epis)").fetchall()]
+    if "ca" not in cols:
+        conn.execute("ALTER TABLE epis ADD COLUMN ca TEXT")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(epi_entregas)").fetchall()]
+    if "quantidade" not in cols:
+        conn.execute("ALTER TABLE epi_entregas ADD COLUMN quantidade INTEGER DEFAULT 1")
+    if "data_devolucao" not in cols:
+        conn.execute("ALTER TABLE epi_entregas ADD COLUMN data_devolucao TEXT")
+    conn.commit()
+
+
+def _migrar_cadastro_colaborador(conn):
+    """Cadastro completo do funcionário (todos os campos opcionais). O `nome` atual
+    continua sendo o nome curto da produção; o nome do documento fica em nome_completo."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(colaboradores)").fetchall()]
+    for c in ("nome_completo", "cpf", "rg", "data_nascimento", "data_admissao", "cargo", "setor",
+              "telefone", "email", "cep", "logradouro", "numero", "bairro", "cidade", "uf",
+              "pis", "ctps", "contato_emergencia", "observacoes"):
+        if c not in cols:
+            conn.execute(f"ALTER TABLE colaboradores ADD COLUMN {c} TEXT")
+    conn.commit()
+
+
+def _migrar_nf_chave(conn):
+    """Chave de acesso da NF-e (44 dígitos), lida automaticamente do PDF anexado.
+    Na primeira vez, preenche também os PDFs que já estavam anexados."""
+    for tabela in ("pedidos", "pedidos_remessas"):
+        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tabela})").fetchall()]
+        if cols and "nf_chave" not in cols:
+            conn.execute(f"ALTER TABLE {tabela} ADD COLUMN nf_chave TEXT")
+    conn.commit()
+    if conn.execute("SELECT 1 FROM configuracoes WHERE chave='nf_chave_backfill_v1'").fetchone():
+        return
+    try:
+        from rotas.pedidos import _ler_chave_nf
+        pasta = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "notas_fiscais")
+        for tabela in ("pedidos", "pedidos_remessas"):
+            for r in conn.execute(f"SELECT id, nf_arquivo FROM {tabela} WHERE nf_arquivo IS NOT NULL AND nf_arquivo != '' AND (nf_chave IS NULL OR nf_chave = '')").fetchall():
+                caminho = os.path.join(pasta, os.path.basename(r[1]))
+                if os.path.isfile(caminho):
+                    ch = _ler_chave_nf(caminho)
+                    if ch:
+                        conn.execute(f"UPDATE {tabela} SET nf_chave=? WHERE id=?", (ch, r[0]))
+        conn.execute("INSERT OR IGNORE INTO configuracoes (chave, valor, descricao) VALUES ('nf_chave_backfill_v1', '1', 'Chaves de NF lidas dos PDFs já anexados')")
+        conn.commit()
+    except Exception:
+        conn.rollback()

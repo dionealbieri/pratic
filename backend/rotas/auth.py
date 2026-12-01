@@ -1,12 +1,21 @@
 from fastapi import APIRouter, Request, Response, HTTPException, Depends
 from pydantic import BaseModel
+from typing import Optional
 from datetime import datetime, timedelta
 import secrets
+import os
 
 from database import get_conn
-from auth_utils import verify_password, hash_password, get_current_user
+from auth_utils import verify_password, hash_password, get_current_user, validar_sessao_db
+from vendedores import juntar_nomes, separar_nomes, vincular_pedidos_sem_vendedor
 
 router = APIRouter()
+
+PERFIS_VALIDOS = ['gestor', 'producao', 'comercial', 'estoque', 'expedicao']
+
+# Modo treinador (só no servidor de treinamento): guarda a sessão do gestor que
+# está conduzindo o treino, para ele poder "ver como" outro perfil e voltar.
+TREINO_COOKIE = "treino_origem"
 
 class LoginIn(BaseModel):
     username: str
@@ -17,11 +26,16 @@ class UserCreateIn(BaseModel):
     password: str
     role: str
     nome: str
+    vendedor_nomes: Optional[str] = ""
+    tambem_vendedor: Optional[bool] = False
 
 class UserUpdateIn(BaseModel):
     role: str
     nome: str
     ativo: int
+    # None = não mexer (compatível com telas antigas que não enviam o campo)
+    vendedor_nomes: Optional[str] = None
+    tambem_vendedor: Optional[bool] = None
 
 class PasswordUpdateIn(BaseModel):
     password: str
@@ -66,6 +80,8 @@ def login(data: LoginIn, response: Response):
             max_age=86400,
             path="/"
         )
+        # Login novo encerra qualquer "Trocar perfil" do treinamento neste navegador
+        response.delete_cookie(key=TREINO_COOKIE, path="/")
         
         return {
             "mensagem": "Autenticado com sucesso",
@@ -97,6 +113,7 @@ def logout(response: Response, current_user = Depends(get_current_user)):
         
     # Limpa o cookie no navegador
     response.delete_cookie(key="session_id", path="/")
+    response.delete_cookie(key=TREINO_COOKIE, path="/")
     return {"mensagem": "Sessão encerrada com sucesso"}
 
 @router.get("/me")
@@ -116,7 +133,8 @@ def get_me(current_user = Depends(get_current_user)):
                 "gestor":   "dashboard,producao,premiacao,pintura,colaboradores,maquinas,pedidos,estoque,epi,saldo-demanda,consumo-medio,gerencial,comunicacao,graficos,relatorios,configuracoes,backup,permissoes,empresa,mobile,estoque_mobile",
                 "producao": "dashboard,producao,premiacao,pintura,colaboradores,maquinas,epi,relatorios",
                 "comercial":"dashboard,pedidos,relatorios",
-                "estoque":  "dashboard,estoque,consumo-medio,relatorios,estoque_mobile"
+                "estoque":  "dashboard,estoque,consumo-medio,relatorios,estoque_mobile",
+                "expedicao":"dashboard,pedidos"
             }
             permissions = defaults.get(role, "")
 
@@ -146,6 +164,7 @@ def get_me(current_user = Depends(get_current_user)):
             "role": role,
             "nome": current_user["nome"],
             "deve_alterar_senha": bool(current_user.get("deve_alterar_senha")),
+            "tambem_vendedor": bool(current_user.get("tambem_vendedor")),
             "permissions": permissions,
             "canais": canais
         }
@@ -164,9 +183,26 @@ def listar_usuarios(current_user = Depends(verificar_gestor)):
     conn = get_conn()
     try:
         rows = conn.execute("""
-            SELECT id, username, role, nome, ativo, criado_em 
+            SELECT id, username, role, nome, ativo, criado_em,
+                   COALESCE(vendedor_nomes, '') AS vendedor_nomes, COALESCE(tambem_vendedor, 0) AS tambem_vendedor
             FROM usuarios 
             ORDER BY nome
+        """).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@router.get("/vendedores")
+def listar_vendedores(current_user = Depends(verificar_gestor)):
+    """Usuários que podem ser vendedor de um pedido (para o Gestor atribuir)."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT id, nome, role, COALESCE(vendedor_nomes, '') AS vendedor_nomes, COALESCE(tambem_vendedor, 0) AS tambem_vendedor
+            FROM usuarios
+            WHERE ativo = 1
+            ORDER BY CASE WHEN role = 'comercial' OR COALESCE(tambem_vendedor, 0) = 1 THEN 0 ELSE 1 END, nome
         """).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -176,7 +212,7 @@ def listar_usuarios(current_user = Depends(verificar_gestor)):
 def criar_usuario(data: UserCreateIn, current_user = Depends(verificar_gestor)):
     username_clean = data.username.strip().lower()
     
-    if data.role not in ['gestor', 'producao', 'comercial', 'estoque']:
+    if data.role not in PERFIS_VALIDOS:
         raise HTTPException(status_code=400, detail="Perfil de acesso inválido.")
         
     conn = get_conn()
@@ -189,17 +225,19 @@ def criar_usuario(data: UserCreateIn, current_user = Depends(verificar_gestor)):
         password_hash = hash_password(data.password)
         
         conn.execute("""
-            INSERT INTO usuarios (username, password_hash, role, nome)
-            VALUES (?, ?, ?, ?)
-        """, (username_clean, password_hash, data.role, data.nome.strip()))
+            INSERT INTO usuarios (username, password_hash, role, nome, vendedor_nomes, tambem_vendedor)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (username_clean, password_hash, data.role, data.nome.strip(),
+              juntar_nomes(separar_nomes(data.vendedor_nomes)), 1 if data.tambem_vendedor else 0))
+        vinculados = vincular_pedidos_sem_vendedor(conn)
         conn.commit()
-        return {"mensagem": "Usuário criado com sucesso"}
+        return {"mensagem": "Usuário criado com sucesso", "pedidos_vinculados": vinculados}
     finally:
         conn.close()
 
 @router.put("/usuarios/{id}")
 def atualizar_usuario(id: int, data: UserUpdateIn, current_user = Depends(verificar_gestor)):
-    if data.role not in ['gestor', 'producao', 'comercial', 'estoque']:
+    if data.role not in PERFIS_VALIDOS:
         raise HTTPException(status_code=400, detail="Perfil de acesso inválido.")
         
     conn = get_conn()
@@ -216,8 +254,15 @@ def atualizar_usuario(id: int, data: UserUpdateIn, current_user = Depends(verifi
             SET role = ?, nome = ?, ativo = ?
             WHERE id = ?
         """, (data.role, data.nome.strip(), data.ativo, id))
+        if data.vendedor_nomes is not None:
+            conn.execute("UPDATE usuarios SET vendedor_nomes = ? WHERE id = ?",
+                         (juntar_nomes(separar_nomes(data.vendedor_nomes)), id))
+        if data.tambem_vendedor is not None:
+            conn.execute("UPDATE usuarios SET tambem_vendedor = ? WHERE id = ?",
+                         (1 if data.tambem_vendedor else 0, id))
+        vinculados = vincular_pedidos_sem_vendedor(conn)
         conn.commit()
-        return {"mensagem": "Usuário atualizado com sucesso"}
+        return {"mensagem": "Usuário atualizado com sucesso", "pedidos_vinculados": vinculados}
     finally:
         conn.close()
 
@@ -263,6 +308,8 @@ def deletar_usuario(id: int, current_user = Depends(verificar_gestor)):
         # Exclui usuário e deleta todas as sessões dele
         conn.execute("DELETE FROM usuarios WHERE id = ?", (id,))
         conn.execute("DELETE FROM sessoes WHERE usuario_id = ?", (id,))
+        # Pedidos desse vendedor voltam para a lista "sem vendedor vinculado"
+        conn.execute("UPDATE pedidos SET vendedor_usuario_id = NULL WHERE vendedor_usuario_id = ?", (id,))
         conn.commit()
         return {"mensagem": "Usuário excluído com sucesso"}
     finally:
@@ -286,6 +333,8 @@ MODULOS_ACOES = {
     'backup':         ['backup','restaurar','limpar'],
     'permissoes':     ['ver','editar'],
     'empresa':        ['ver','editar'],
+    'expedicao':      ['ver','despachar','desfazer'],
+    'pedidos_sac':    ['ver','buscar','decidir'],
 }
 
 PERMISSOES_GESTOR = {modulo: acoes for modulo, acoes in MODULOS_ACOES.items()}
@@ -363,3 +412,129 @@ def get_minhas_permissoes(current_user = Depends(get_current_user)):
 
     # Sem permissões definidas — retornar tudo negado
     return {modulo: {acao: False for acao in acoes} for modulo, acoes in MODULOS_ACOES.items()}
+
+
+# ─── MODO TREINADOR: TROCAR DE PERFIL COM UM CLIQUE ─────────────────────────────
+# Só existe quando PRATIC_AMBIENTE=treinamento (Coolify). Na produção as rotas
+# respondem 404 e nada muda. Quem pode trocar: um Gestor logado (ou o Gestor que
+# começou a troca, guardado no cookie treino_origem).
+
+ROTULOS_PERFIL = [
+    ("gestor", "🖥️ Gestor"),
+    ("comercial", "🏢 Comercial"),
+    ("producao", "🏭 Produção"),
+    ("estoque", "📦 Estoque"),
+    ("expedicao", "🚚 Expedição"),
+]
+
+
+def _em_treinamento() -> bool:
+    return (os.environ.get("PRATIC_AMBIENTE") or "").strip().lower() == "treinamento"
+
+
+def _treinador(request: Request):
+    """Devolve (usuario_gestor, session_id_do_gestor) ou (None, None)."""
+    for sid in (request.cookies.get(TREINO_COOKIE), request.cookies.get("session_id")):
+        u = validar_sessao_db(sid) if sid else None
+        if u and u.get("role") == "gestor":
+            return u, sid
+    return None, None
+
+
+def _exigir_treinador(request: Request):
+    if not _em_treinamento():
+        raise HTTPException(status_code=404, detail="Disponível só no ambiente de treinamento.")
+    treinador, sid = _treinador(request)
+    if not treinador:
+        raise HTTPException(status_code=403, detail="Só o Gestor que conduz o treinamento pode trocar de perfil.")
+    return treinador, sid
+
+
+@router.get("/treino/perfis")
+def treino_perfis(request: Request):
+    treinador, _sid = _exigir_treinador(request)
+    atual = validar_sessao_db(request.cookies.get("session_id")) or treinador
+    conn = get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT id, nome, username, role, COALESCE(tambem_vendedor, 0) AS tambem_vendedor FROM usuarios
+            WHERE ativo = 1 ORDER BY nome COLLATE NOCASE
+        """).fetchall()
+        q = conn.execute("SELECT valor FROM configuracoes WHERE chave = 'treino_dados_de'").fetchone()
+        dados_de = q["valor"] if q else ""
+    finally:
+        conn.close()
+    perfis = []
+    for role, rotulo in ROTULOS_PERFIL:
+        perfis.append({
+            "role": role,
+            "rotulo": rotulo,
+            # Comercial também lista quem é de outro perfil marcado "Também é vendedor"
+            # (abre direto no portal do vendedor dele: "portal": true)
+            "usuarios": [{"id": r["id"], "nome": r["nome"], "username": r["username"],
+                          "portal": role == "comercial" and r["role"] != "comercial"}
+                         for r in rows if r["role"] == role or (role == "comercial" and r["tambem_vendedor"])],
+        })
+    return {
+        "treinador": {"id": treinador["id"], "nome": treinador["nome"]},
+        "atual": {"id": atual["id"], "nome": atual["nome"], "role": atual["role"]},
+        "perfis": perfis,
+        "dados_de": dados_de,
+        "origem": ((os.environ.get("PRATIC_ORIGEM_URL") or "https://pratic.criadorpro.com.br").strip().rstrip("/")
+                   .replace("https://", "").replace("http://", "")),
+        "copia_configurada": len((os.environ.get("PRATIC_SYNC_TOKEN") or "").strip()) >= 24,
+    }
+
+
+class TreinoEntrarIn(BaseModel):
+    usuario_id: Optional[int] = None
+    role: Optional[str] = None
+
+
+@router.post("/treino/entrar")
+def treino_entrar(data: TreinoEntrarIn, request: Request, response: Response):
+    treinador, sid_treinador = _exigir_treinador(request)
+    conn = get_conn()
+    try:
+        alvo = None
+        if data.usuario_id:
+            alvo = conn.execute("SELECT id, nome, username, role, ativo FROM usuarios WHERE id = ?",
+                                (data.usuario_id,)).fetchone()
+            if not alvo or not alvo["ativo"]:
+                raise HTTPException(status_code=404, detail="Usuário não encontrado ou desativado.")
+        elif data.role in PERFIS_VALIDOS:
+            alvo = conn.execute("""SELECT id, nome, username, role, ativo FROM usuarios
+                                   WHERE role = ? AND ativo = 1 ORDER BY id LIMIT 1""", (data.role,)).fetchone()
+            if not alvo:
+                # Nenhum usuário com esse perfil no treino: cria um só para o treinamento
+                rotulo = dict(ROTULOS_PERFIL).get(data.role, data.role).split(" ", 1)[-1]
+                username = f"treino.{data.role}"
+                conn.execute("""INSERT OR IGNORE INTO usuarios (username, password_hash, role, nome, deve_alterar_senha)
+                                VALUES (?, ?, ?, ?, 0)""",
+                             (username, hash_password(secrets.token_hex(16)), data.role, f"Treino {rotulo}"))
+                alvo = conn.execute("SELECT id, nome, username, role, ativo FROM usuarios WHERE username = ?",
+                                    (username,)).fetchone()
+        else:
+            raise HTTPException(status_code=400, detail="Informe o usuário ou o perfil.")
+
+        sid_atual = request.cookies.get("session_id")
+        # Sessão "emprestada" anterior (não é a do treinador): descarta
+        if sid_atual and sid_atual != sid_treinador:
+            conn.execute("DELETE FROM sessoes WHERE session_id = ?", (sid_atual,))
+
+        if alvo["id"] == treinador["id"]:
+            nova_sid = sid_treinador          # voltou para o próprio usuário
+        else:
+            # No treino ninguém fica preso na tela de "troque a senha"
+            conn.execute("UPDATE usuarios SET deve_alterar_senha = 0 WHERE id = ?", (alvo["id"],))
+            nova_sid = secrets.token_hex(32)
+            expira_em = (datetime.now() + timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute("INSERT INTO sessoes (session_id, usuario_id, expira_em) VALUES (?, ?, ?)",
+                         (nova_sid, alvo["id"], expira_em))
+        conn.commit()
+    finally:
+        conn.close()
+
+    response.set_cookie(key="session_id", value=nova_sid, httponly=True, samesite="lax", max_age=86400, path="/")
+    response.set_cookie(key=TREINO_COOKIE, value=sid_treinador, httponly=True, samesite="lax", max_age=86400, path="/")
+    return {"usuario": {"id": alvo["id"], "nome": alvo["nome"], "username": alvo["username"], "role": alvo["role"]}}
