@@ -209,9 +209,11 @@ def dashboard(mes: str, incluir_produzidos_enviados: bool = False):
     # (tampa etc.) pendente de separação — ou seja, se ainda falta algo de fato.
     # 'enviado' na prática nunca tem pendência de revenda (o despacho já bloqueia
     # isso), mas a regra cobre o caso mesmo assim por segurança.
+    # 'em_estoque' (guardado no estoque do cliente) também já foi produzido: o prazo
+    # deixa de valer — os copos saem depois, pelo botão Entregar do estoque do cliente.
     filtro_produzido_enviado = "" if incluir_produzidos_enviados else """
         AND (
-            p.status NOT IN ('produzido','aguardando_nf','aguardando_retirada','enviado','retirado')
+            p.status NOT IN ('produzido','aguardando_nf','aguardando_retirada','enviado','retirado','em_estoque')
             OR EXISTS (
                 SELECT 1 FROM pedidos_itens pi
                 JOIN estoque_produtos ep ON pi.produto_id = ep.id
