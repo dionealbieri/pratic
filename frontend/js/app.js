@@ -6225,6 +6225,159 @@ function exportarRelatorioTransp(formato) {
 }
 window.exportarRelatorioTransp = exportarRelatorioTransp;
 
+// ─── RELATÓRIO DE PEDIDOS EM ABERTO (gestor e produção) ──────────────────────
+const _REL_AB_STATUS = [
+  ['aberto', 'Aberto', true], ['em_producao', 'Em produção', true], ['produzido', 'Produzido', false],
+  ['em_estoque', 'Em estoque do cliente', false], ['aguardando_nf', 'Aguardando NF', false],
+  ['aguardando_retirada', 'Aguardando retirada', false], ['enviado', 'Enviado', false], ['retirado', 'Retirado', false],
+];
+const _REL_AB_NOME = Object.fromEntries(_REL_AB_STATUS.map(s => [s[0], s[1]]));
+let _relAbDados = null;
+
+function _relAbNum(v) { return Number(v || 0).toLocaleString('pt-BR', { maximumFractionDigits: 2 }); }
+function _relAbData(s) { if (!s) return '—'; const [a, m, d] = String(s).slice(0, 10).split('-'); return d ? `${d}/${m}/${a}` : s; }
+
+function abrirRelatorioAbertos() {
+  const box = document.getElementById('rel-ab-status');
+  if (box && !box.childElementCount) {
+    box.innerHTML = _REL_AB_STATUS.map(([v, n, on]) =>
+      `<label style="display:flex;gap:5px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" value="${v}" ${on ? 'checked' : ''}> ${n}</label>`).join('');
+  }
+  const ehComercial = window.usuarioLogado && window.usuarioLogado.role === 'comercial';
+  const vw = document.getElementById('rel-ab-vend-wrap');
+  if (vw) vw.style.display = ehComercial ? 'none' : '';
+  openModal('modal-rel-abertos');
+  gerarRelatorioAbertos();
+}
+
+async function gerarRelatorioAbertos() {
+  const prev = document.getElementById('rel-ab-preview');
+  const sts = Array.from(document.querySelectorAll('#rel-ab-status input:checked')).map(i => i.value);
+  if (!sts.length) { prev.innerHTML = '<p style="color:#b45309">Marque pelo menos um status.</p>'; return; }
+  const q = new URLSearchParams({ status: sts.join(',') });
+  const vend = document.getElementById('rel-ab-vendedor')?.value;
+  const prazo = document.getElementById('rel-ab-prazo')?.value;
+  if (vend) q.set('vendedor_id', vend);
+  if (prazo) q.set('prazo_ate', prazo);
+  prev.innerHTML = '<p style="color:#666">Gerando...</p>';
+  try {
+    _relAbDados = await api('/pedidos/relatorio-abertos?' + q.toString());
+  } catch (e) {
+    prev.innerHTML = `<p style="color:#b91c1c">Não consegui gerar: ${_escHtml(e.message)}</p>`;
+    return;
+  }
+  const sel = document.getElementById('rel-ab-vendedor');
+  if (sel && (_relAbDados.vendedores || []).length) {
+    const atual = sel.value;
+    sel.innerHTML = '<option value="">Todos</option>' + _relAbDados.vendedores
+      .map(v => `<option value="${v.id}" ${String(v.id) === atual ? 'selected' : ''}>${_escHtml(v.nome)}</option>`).join('');
+  }
+  _relAbRender();
+}
+
+function _relAbHtml(d, comItens, comProduto) {
+  const r = d.resumo || {};
+  const card = (rot, val, cor) => `<div style="flex:1;min-width:120px;border:1px solid #ddd;border-radius:8px;padding:8px 10px">
+      <div style="font-size:10px;text-transform:uppercase;color:#666;letter-spacing:.4px">${rot}</div>
+      <div style="font-size:20px;font-weight:700;color:${cor || '#111'}">${val}</div></div>`;
+  const vendSel = document.getElementById('rel-ab-vendedor');
+  const vendNome = vendSel && vendSel.value ? vendSel.options[vendSel.selectedIndex].text : '';
+  const prazoAte = document.getElementById('rel-ab-prazo')?.value;
+  const filtros = [
+    'Status: ' + (d.filtro_status || []).map(s => _REL_AB_NOME[s] || s).join(', '),
+    vendNome ? 'Vendedor: ' + vendNome : '',
+    prazoAte ? 'Prazo até ' + _relAbData(prazoAte) : '',
+  ].filter(Boolean).join(' · ');
+
+  let h = `<div style="font-size:11px;color:#555;margin-bottom:10px">Gerado em ${_escHtml(d.gerado_em)} · ${_escHtml(filtros)}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
+      ${card('Pedidos', r.pedidos || 0)}
+      ${card('Atrasados', r.atrasados || 0, (r.atrasados ? '#b91c1c' : '#111'))}
+      ${card('Vencem em até 3 dias', r.vence_3d || 0, (r.vence_3d ? '#b45309' : '#111'))}
+      ${card('Itens a produzir', r.itens_pendentes || 0)}
+      ${card('Falta produzir (un.)', _relAbNum(r.falta_produzir))}
+    </div>`;
+
+  const th = 'style="background:#333;color:#fff;padding:6px;text-align:left;font-size:11px"';
+  const td = 'style="padding:5px 6px;border-bottom:1px solid #ddd;font-size:11.5px;vertical-align:top"';
+  if (!(d.pedidos || []).length) {
+    h += '<p style="color:#555">Nenhum pedido com esses filtros.</p>';
+  } else {
+    h += `<div style="font-weight:700;font-size:13px;margin:4px 0 6px">Pedidos por prazo (atrasados primeiro)</div>
+      <table style="width:100%;border-collapse:collapse;margin-bottom:18px"><thead><tr>
+        <th ${th}>Nº</th><th ${th}>Cliente</th><th ${th}>Vendedor</th><th ${th}>Pedido em</th><th ${th}>Prazo</th>
+        <th ${th}>Dias</th><th ${th}>Status</th><th ${th}>Produção</th><th ${th}>Origem</th></tr></thead><tbody>`;
+    for (const p of d.pedidos) {
+      let diasTxt = '—', diasCor = '#666';
+      if (p.dias !== null && p.dias !== undefined) {
+        if (p.dias < 0) { diasTxt = `Atrasado ${-p.dias}d`; diasCor = '#b91c1c'; }
+        else if (p.dias === 0) { diasTxt = 'Hoje'; diasCor = '#b45309'; }
+        else { diasTxt = p.dias + 'd'; diasCor = p.dias <= 3 ? '#b45309' : '#111'; }
+      }
+      const bg = p.dias !== null && p.dias < 0 ? 'background:#fef2f2;' : '';
+      h += `<tr style="${bg}">
+        <td ${td}><b>${_escHtml(p.numero_pedido)}</b>${p.prioridade ? ' <span title="Prioridade aprovada">⭐</span>' : ''}</td>
+        <td ${td}>${_escHtml(p.cliente)}</td>
+        <td ${td}>${_escHtml(p.vendedor || '—')}</td>
+        <td ${td}>${_relAbData(p.data_pedido)}</td>
+        <td ${td}>${_relAbData(p.prazo)}</td>
+        <td ${td}><b style="color:${diasCor}">${diasTxt}</b></td>
+        <td ${td}>${_escHtml(_REL_AB_NOME[p.status] || p.status)}</td>
+        <td ${td}><span style="white-space:nowrap">${p.pct}%${p.falta > 0 ? ` · falta ${_relAbNum(p.falta)}` : ''}</span></td>
+        <td ${td}>${p.origem}${p.tem_arte ? ' · 🎨 arte' : ''}</td></tr>`;
+      if (p.observacao) {
+        h += `<tr style="${bg}"><td ${td}></td><td ${td} colspan="8"><b>Obs. produção: ${_escHtml(p.observacao)}</b></td></tr>`;
+      }
+      if (comItens && (p.itens || []).length) {
+        const linhas = p.itens.map(i => {
+          const cor = i.falta > 0 ? '#111' : '#16a34a';
+          const fim = i.revenda ? (i.falta > 0 ? 'revenda (separar)' : 'revenda ✓')
+                    : (i.falta > 0 ? (i.produzida > 0 ? `feito ${_relAbNum(i.produzida)} · ` : '') + `<b>falta ${_relAbNum(i.falta)}</b>` : 'pronto ✓');
+          return `<div style="display:flex;gap:10px;justify-content:space-between;color:${cor}">
+              <span>• ${_escHtml(i.descricao)}</span><span style="white-space:nowrap">${_relAbNum(i.quantidade)} ${_escHtml(i.unidade || '')} — ${fim}</span></div>`;
+        }).join('');
+        h += `<tr style="${bg}"><td ${td}></td><td ${td} colspan="8" style="padding:2px 6px 8px;border-bottom:1px solid #ddd;font-size:11px;color:#333">${linhas}</td></tr>`;
+      }
+    }
+    h += '</tbody></table>';
+  }
+
+  if (comProduto && (d.por_produto || []).length) {
+    h += `<div style="font-weight:700;font-size:13px;margin:4px 0 6px;page-break-before:auto">O que falta produzir, por produto</div>
+      <table style="width:100%;border-collapse:collapse"><thead><tr>
+        <th ${th}>Produto</th><th ${th} style="background:#333;color:#fff;padding:6px;text-align:right;font-size:11px">Falta (un.)</th>
+        <th ${th}>Pedidos</th><th ${th}>Prazo mais próximo</th></tr></thead><tbody>
+      ${d.por_produto.map(g => `<tr><td ${td}>${_escHtml(g.descricao)}</td>
+        <td ${td} style="padding:5px 6px;border-bottom:1px solid #ddd;font-size:11.5px;text-align:right"><b>${_relAbNum(g.falta)}</b></td>
+        <td ${td}>${g.pedidos}</td><td ${td}>${_relAbData(g.prazo_mais_proximo)}</td></tr>`).join('')}
+      </tbody></table>`;
+  }
+  return h;
+}
+
+function _relAbRender() {
+  const prev = document.getElementById('rel-ab-preview');
+  if (!prev || !_relAbDados) return;
+  prev.innerHTML = _relAbHtml(_relAbDados,
+    document.getElementById('rel-ab-itens')?.checked, document.getElementById('rel-ab-produto')?.checked);
+}
+
+function imprimirRelatorioAbertos() {
+  if (!_relAbDados) return;
+  const corpo = _relAbHtml(_relAbDados,
+    document.getElementById('rel-ab-itens')?.checked, document.getElementById('rel-ab-produto')?.checked);
+  const titulo = 'Relatório de Pedidos em Aberto';
+  const win = window.open('', '_blank');
+  if (!win) { alert('O navegador bloqueou a janela de impressão. Libere pop-ups para este site.'); return; }
+  win.document.write(`<html><head><title>${titulo}</title><style>@page{size:A4;margin:0}body{font-family:Arial,sans-serif;margin:12mm 12mm 20mm 12mm;color:#111;-webkit-print-color-adjust:exact;print-color-adjust:exact}tr{page-break-inside:avoid}thead{display:table-header-group}.print-footer{position:fixed;bottom:8mm;left:12mm;right:12mm;border-top:1px solid #ddd;padding-top:6px;display:flex;justify-content:space-between;font-size:10px;color:#777;counter-increment:page}.page-number::after{content:counter(page)}</style></head><body>${_getEmpresaHeader(titulo)}${corpo}${typeof _getPrintFooter === 'function' ? _getPrintFooter() : ''}</body></html>`);
+  win.document.close();
+  setTimeout(() => win.print(), 500);
+}
+window.abrirRelatorioAbertos = abrirRelatorioAbertos;
+window.gerarRelatorioAbertos = gerarRelatorioAbertos;
+window.imprimirRelatorioAbertos = imprimirRelatorioAbertos;
+window._relAbRender = _relAbRender;
+
 async function loadPedidos_init() {
   const btnAcomp = document.getElementById('ptab-acompanhamento');
   if (btnAcomp) btnAcomp.style.display = (window.usuarioLogado && window.usuarioLogado.role === 'gestor') ? '' : 'none';
