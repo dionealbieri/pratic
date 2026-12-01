@@ -3859,6 +3859,165 @@ def marcar_item_separado(id: int, body: MarcarSeparadoIn, current_user: dict = D
     conn.close()
     return {"mensagem": "Item marcado como separado" if body.marcar else "Marcação desfeita", "status_separacao": novo_status}
 
+# ─── RELATÓRIO DE PEDIDOS EM ABERTO ──────────────────────────────────────────
+# Fica antes de GET /{id} para a rota não ser confundida com um id de pedido.
+
+def _status_efetivo_rel(stored, itens):
+    """Mesma regra da lista de Pedidos (listar_pedidos), calculada a partir dos itens."""
+    stored = stored or "aberto"
+    if stored in STATUS_LIBERADOS + STATUS_CONCLUIDOS + ("em_estoque",):
+        return stored
+    tot = len(itens)
+    prod = [i for i in itens if not i["revenda"]]
+    entr = sum(1 for i in itens if i["status"] == "entregue")
+    feitos = sum(1 for i in prod if i["status"] in ("produzido", "entregue")
+                 or (i["quantidade"] > 0 and i["produzida"] >= i["quantidade"]))
+    iniciados = sum(1 for i in prod if i["produzida"] > 0
+                    or i["status"] in ("em_producao", "produzido", "entregue"))
+    if tot > 0 and entr == tot:
+        return "entregue"
+    if not prod or feitos == len(prod):
+        return "produzido"
+    if iniciados > 0:
+        return "em_producao"
+    return stored
+
+
+@router.get("/relatorio-abertos")
+def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
+                              vendedor_id: Optional[int] = None,
+                              prazo_ate: Optional[str] = None,
+                              current_user: dict = Depends(get_current_user)):
+    """Relatório de pedidos em aberto (gestor e produção).
+    status: lista separada por vírgula, comparada com o status efetivo (o mesmo da lista
+    de Pedidos). Vendedor do perfil Comercial só recebe os próprios pedidos."""
+    from datetime import date
+    filtro = [x.strip() for x in (status or "").split(",") if x.strip()]
+    if not filtro:
+        filtro = ["aberto", "em_producao"]
+    hoje = date.today()
+    conn = get_conn()
+    try:
+        sql = """
+            SELECT p.id, p.numero_pedido, p.status, p.prazo_entrega, p.created_at,
+                   p.vendedor, p.vendedor_usuario_id, uv.nome AS vendedor_usuario_nome,
+                   p.prioridade_status, p.info_observacao,
+                   c.razao_social AS cliente_nome, c.nome_fantasia,
+                   (SELECT COUNT(*) FROM pedidos_artes a WHERE a.pedido_id = p.id) AS qtd_artes,
+                   (SELECT COUNT(*) FROM sac_vendas s WHERE s.pedido_id = p.id) AS do_sac
+            FROM pedidos p
+            JOIN pedidos_clientes c ON c.id = p.cliente_id
+            LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
+            WHERE COALESCE(p.status,'aberto') != 'entregue'
+        """
+        params = []
+        if current_user.get("role") == "comercial":
+            sql += " AND p.vendedor_usuario_id = ?"
+            params.append(current_user["id"])
+            desde = _vendedor_desde(conn)
+            if desde:
+                sql += " AND date(p.created_at) >= ?"
+                params.append(desde)
+        elif vendedor_id:
+            sql += " AND p.vendedor_usuario_id = ?"
+            params.append(vendedor_id)
+        if prazo_ate:
+            sql += " AND date(p.prazo_entrega) <= date(?)"
+            params.append(prazo_ate)
+        try:
+            peds = conn.execute(sql + " ORDER BY p.prazo_entrega ASC, p.numero_pedido", params).fetchall()
+        except Exception:
+            # Banco antigo sem pedidos_artes/sac_vendas: segue sem essas duas colunas
+            sql2 = sql.replace("(SELECT COUNT(*) FROM pedidos_artes a WHERE a.pedido_id = p.id)", "0") \
+                      .replace("(SELECT COUNT(*) FROM sac_vendas s WHERE s.pedido_id = p.id)", "0")
+            peds = conn.execute(sql2 + " ORDER BY p.prazo_entrega ASC, p.numero_pedido", params).fetchall()
+
+        ids = [r["id"] for r in peds]
+        itens_por = {}
+        if ids:
+            marc = ",".join("?" * len(ids))
+            for r in conn.execute(f"""
+                SELECT i.pedido_id, i.descricao, i.quantidade, COALESCE(i.qtd_produzida,0) AS produzida,
+                       i.unidade, COALESCE(i.status,'aberto') AS status,
+                       CASE WHEN ec.tipo = 'revenda' THEN 1 ELSE 0 END AS revenda
+                FROM pedidos_itens i
+                LEFT JOIN estoque_produtos pr ON pr.id = i.produto_id
+                LEFT JOIN estoque_categorias ec ON ec.id = pr.categoria_id
+                WHERE i.pedido_id IN ({marc}) ORDER BY i.pedido_id, i.id""", ids).fetchall():
+                d = dict(r)
+                d["quantidade"] = float(d["quantidade"] or 0)
+                d["produzida"] = float(d["produzida"] or 0)
+                if d["status"] == "entregue" or (d["revenda"] and d["status"] in ("produzido", "entregue")):
+                    d["falta"] = 0.0
+                else:
+                    d["falta"] = max(0.0, d["quantidade"] - d["produzida"])
+                itens_por.setdefault(d["pedido_id"], []).append(d)
+        vendedores = [] if current_user.get("role") == "comercial" else [dict(r) for r in conn.execute(
+            """SELECT DISTINCT u.id, u.nome FROM pedidos p JOIN usuarios u ON u.id = p.vendedor_usuario_id
+               WHERE COALESCE(p.status,'aberto') != 'entregue' ORDER BY u.nome""")]
+    finally:
+        conn.close()
+
+    pedidos, por_produto = [], {}
+    resumo = {"pedidos": 0, "atrasados": 0, "vence_3d": 0, "falta_produzir": 0.0, "itens_pendentes": 0}
+    for r in peds:
+        itens = itens_por.get(r["id"], [])
+        st = _status_efetivo_rel(r["status"], itens)
+        if st not in filtro:
+            continue
+        try:
+            dias = (date.fromisoformat(str(r["prazo_entrega"])[:10]) - hoje).days
+        except Exception:
+            dias = None
+        conta_prazo = st not in ("em_estoque",) + STATUS_POS_PRODUCAO
+        qtd_total = sum(i["quantidade"] for i in itens)
+        qtd_feita = sum(min(i["produzida"], i["quantidade"]) for i in itens if not i["revenda"])
+        qtd_prod = sum(i["quantidade"] for i in itens if not i["revenda"])
+        falta = sum(i["falta"] for i in itens if not i["revenda"])
+        pedidos.append({
+            "id": r["id"], "numero_pedido": r["numero_pedido"],
+            "cliente": r["nome_fantasia"] or r["cliente_nome"], "razao_social": r["cliente_nome"],
+            "vendedor": r["vendedor_usuario_nome"] or r["vendedor"] or "",
+            "data_pedido": str(r["created_at"] or "")[:10], "prazo": str(r["prazo_entrega"] or "")[:10],
+            "dias": dias if conta_prazo else None, "status": st,
+            "prioridade": r["prioridade_status"] == "aprovada",
+            "origem": "SAC" if r["do_sac"] else "Manual", "tem_arte": bool(r["qtd_artes"]),
+            "observacao": r["info_observacao"] or "",
+            "qtd_total": qtd_total, "falta": falta,
+            "pct": round(100 * qtd_feita / qtd_prod) if qtd_prod else 100,
+            "itens": [{k: i[k] for k in ("descricao", "quantidade", "produzida", "falta", "unidade", "status", "revenda")}
+                      for i in itens],
+        })
+        resumo["pedidos"] += 1
+        if conta_prazo and dias is not None:
+            if dias < 0:
+                resumo["atrasados"] += 1
+            elif dias <= 3:
+                resumo["vence_3d"] += 1
+        resumo["falta_produzir"] += falta
+        for i in itens:
+            if i["revenda"] or i["falta"] <= 0:
+                continue
+            resumo["itens_pendentes"] += 1
+            chave = (i["descricao"] or "").strip().upper()
+            g = por_produto.setdefault(chave, {"descricao": (i["descricao"] or "").strip(), "falta": 0.0,
+                                               "pedidos": 0, "prazo_mais_proximo": None})
+            g["falta"] += i["falta"]
+            g["pedidos"] += 1
+            pz = str(r["prazo_entrega"] or "")[:10]
+            if pz and (g["prazo_mais_proximo"] is None or pz < g["prazo_mais_proximo"]):
+                g["prazo_mais_proximo"] = pz
+
+    def _ordem(p):
+        return (p["dias"] is None, p["dias"] if p["dias"] is not None else 0, p["numero_pedido"] or "")
+    pedidos.sort(key=_ordem)
+    return {
+        "gerado_em": __import__("datetime").datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "filtro_status": filtro, "resumo": resumo, "pedidos": pedidos, "vendedores": vendedores,
+        "por_produto": sorted(por_produto.values(), key=lambda g: (g["prazo_mais_proximo"] or "9999", -g["falta"])),
+    }
+
+
 @router.get("/{id}")
 def buscar_pedido(id: int, current_user: dict = Depends(get_current_user)):
     conn = get_conn()
