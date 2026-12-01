@@ -691,6 +691,7 @@
             </select>
           </div>
           <div class="flex gap-2 items-center" style="flex-shrink: 0; align-self: flex-start;">
+            <button class="btn btn-secondary" onclick="abrirRelatorioAbertos()" title="Relatório dos pedidos em aberto: por prazo, com o que falta produzir. Imprime ou salva em PDF.">📊 Relatório em aberto</button>
             <button class="btn btn-secondary" onclick="openModalImportarPedido()" data-perm-importar="pedidos">📎 Importar Pedido</button>
             <button class="btn btn-primary" onclick="abrirPDV()" data-perm-criar="pedidos">+ Novo Pedido</button>
           </div>
@@ -2776,6 +2777,36 @@
     </div>
   </div>
 </div>
+<div class="modal-overlay" id="modal-rel-abertos">
+  <div class="modal" style="max-width:1100px;width:96vw">
+    <div class="modal-title">📊 Relatório de pedidos em aberto</div>
+    <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;margin-bottom:12px">
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Status que entram</div>
+        <div id="rel-ab-status" style="display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;max-width:560px"></div>
+      </div>
+      <div id="rel-ab-vend-wrap">
+        <label for="rel-ab-vendedor" style="font-size:12px;color:var(--muted)">Vendedor</label>
+        <select id="rel-ab-vendedor" style="min-width:170px"><option value="">Todos</option></select>
+      </div>
+      <div>
+        <label for="rel-ab-prazo" style="font-size:12px;color:var(--muted)">Prazo até</label>
+        <input type="date" id="rel-ab-prazo" title="Deixe vazio para todos os prazos">
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;font-size:13px">
+        <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="rel-ab-itens" checked onchange="_relAbRender()"> Itens de cada pedido</label>
+        <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="rel-ab-produto" checked onchange="_relAbRender()"> Resumo por produto</label>
+      </div>
+      <div style="display:flex;gap:8px;margin-left:auto">
+        <button class="btn btn-primary" onclick="gerarRelatorioAbertos()">↻ Gerar</button>
+        <button class="btn btn-secondary" onclick="imprimirRelatorioAbertos()">🖨️ Imprimir / PDF</button>
+        <button class="btn btn-secondary" onclick="closeModal('modal-rel-abertos')">Fechar</button>
+      </div>
+    </div>
+    <div id="rel-ab-preview" style="background:#fff;color:#111;border-radius:10px;padding:18px;max-height:65vh;overflow:auto"></div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="modal-importar-pedido">
   <div class="modal" style="max-width:680px;width:95vw">
     <div class="modal-title">Importar Pedido por Arquivo</div>
@@ -3459,7 +3490,7 @@
 
 <script src="js/cotacao.js?v=20261117-cubado2"></script>
 <script src="js/estoque-cliente.js?v=20261126-estcli6"></script>
-<script src="js/app.js?v=20261201-sac14"></script>
+<script src="js/app.js?v=20261201-rel1"></script>
 <script src="js/sac.js?v=20261127-sac13"></script>
 <script src="js/autorefresh.js?v=20261126b"></script>
 <script>
