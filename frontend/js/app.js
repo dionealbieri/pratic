@@ -6577,7 +6577,7 @@ async function loadPedidos() {
       <td>${p.cliente_nome}${revBadge}</td>
       <td>${p.vendedor || '—'}</td>
       <td>${fmtDate(p.prazo_entrega)}</td>
-      <td style="color:${diasCor};font-weight:700">${dias<0?'Vencido':dias+'d'}</td>
+      <td style="color:${(p.status_efetivo||p.status)==='em_estoque'?'var(--muted)':diasCor};font-weight:700"${(p.status_efetivo||p.status)==='em_estoque'?' title="Produzido e guardado no estoque do cliente: o prazo não conta mais"':''}>${(p.status_efetivo||p.status)==='em_estoque'?'—':dias<0?'Vencido':dias+'d'}</td>
       <td>${p.itens_produzidos}/${p.total_itens}</td>
       <td><span class="pill ${STATUS_PILL_PED[p.status_efetivo||p.status]}">${STATUS_LABEL_PED[p.status_efetivo||p.status]}</span>${(p.marca_divergente||0) > 0 ? `<div style="margin-top:4px"><span class="pill pill-danger" style="cursor:pointer;white-space:nowrap" title="A Produção lançou uma marca que não está no pedido. Abra o pedido e use 🔁 Corrigir marca (ou corrija o pedido), senão o estoque baixa da marca errada." onclick="verDetalhesPedido(${p.id})">⚠ Marca divergente</span></div>` : ''}</td>
       <td class="flex gap-2">
