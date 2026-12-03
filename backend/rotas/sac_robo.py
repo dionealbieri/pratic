@@ -13,7 +13,10 @@ Variáveis no Coolify (app teste):
   SAC_USUARIO, SAC_SENHA         login do SAC (obrigatórias)
   SAC_LICENCA                    nº da licença (padrão 3382)
   SAC_AUTO=0                     desliga a leitura a cada 15 min (o botão "Sincronizar agora" continua)
-No app de treinamento (PRATIC_AMBIENTE definido) o robô fica desligado: lá os dados vêm do teste.
+No app de treinamento (PRATIC_AMBIENTE definido) as vendas aprovadas (A) chegam pela cópia
+("Atualizar dados"). Lá o robô só liga se o app de treino também tiver SAC_USUARIO/SAC_SENHA, e
+então traz só ORÇAMENTOS (situação L) dos últimos DIAS_ORCAMENTO_TREINO dias — eles nunca entram
+na operação, então a turma treina com pedidos de verdade sem risco.
 """
 import os
 import re
@@ -33,6 +36,7 @@ INTERVALO_MIN = 15
 BASE = (os.environ.get("SAC_BASE_URL") or "https://www.sacvarejo.com.br/site/").rstrip("/") + "/"
 JANELA_CANCEL_DIAS = 30        # confere cancelamentos das vendas dos últimos 30 dias
 MAX_PDFS_POR_LEITURA = 40
+DIAS_ORCAMENTO_TREINO = 7      # treino: orçamentos (L) lançados nos últimos 7 dias
 
 _lock = asyncio.Lock()
 _tarefa = None
@@ -59,9 +63,19 @@ def configurado() -> bool:
     return bool((os.environ.get("SAC_USUARIO") or "").strip() and (os.environ.get("SAC_SENHA") or "").strip())
 
 
+def modo_treino() -> bool:
+    return bool((os.environ.get("PRATIC_AMBIENTE") or "").strip())
+
+
+def situacao_aceita() -> str:
+    """Situação do SAC que vira venda na caixa: A na operação, L (orçamento) no treino."""
+    return "L" if modo_treino() else "A"
+
+
 def motivo_desligado() -> str:
-    if (os.environ.get("PRATIC_AMBIENTE") or "").strip():
-        return "No treinamento o robô fica desligado (os dados vêm do app teste)."
+    if modo_treino() and not configurado():
+        return ("Treinamento: as vendas chegam pelo “Atualizar dados”. Para o robô trazer orçamentos (L) do SAC, "
+                "coloque SAC_USUARIO e SAC_SENHA no app de treino.")
     return ""
 
 
@@ -266,7 +280,10 @@ async def sincronizar(origem: str = "manual") -> dict:
             desde = _hoje()
         consulta = min(desde, _hoje() - datetime.timedelta(days=JANELA_CANCEL_DIAS))
 
-        res = {"novas": 0, "ja_existiam": 0, "canceladas": 0, "ignoradas_L": 0, "erros": []}
+        aceita = situacao_aceita()
+        if aceita == "L":
+            desde = max(desde, _hoje() - datetime.timedelta(days=DIAS_ORCAMENTO_TREINO))
+        res = {"novas": 0, "ja_existiam": 0, "canceladas": 0, "ignoradas_L": 0, "erros": [], "modo": "treino" if aceita == "L" else "operacao"}
         cli = SacCliente()
         try:
             await cli.login()
@@ -298,7 +315,7 @@ async def sincronizar(origem: str = "manual") -> dict:
                     if mud and mud.startswith("cancelada"):
                         res["canceladas"] += 1
                     continue
-                if sit != "A":
+                if sit != aceita:
                     if sit == "L":
                         res["ignoradas_L"] += 1
                     continue
@@ -307,6 +324,7 @@ async def sincronizar(origem: str = "manual") -> dict:
                 tipo = str(_campo(reg, "TipoLancamento", "TIPO_LANCAMENTO") or "V").upper()[:1]
                 if tipo not in ("V", ""):
                     continue
+                meta["situacao"] = sit
                 baixar.append(meta)
 
             for meta in sorted(baixar, key=lambda m: int(m["venda"]) if m["venda"].isdigit() else 0)[:MAX_PDFS_POR_LEITURA]:
@@ -316,7 +334,7 @@ async def sincronizar(origem: str = "manual") -> dict:
                     def _registrar(caminho=tmp, m=meta):
                         c2 = get_conn()
                         try:
-                            return sacmod.registrar_pdf(c2, caminho, f"venda_{m['venda']}.pdf", "robo", "A", m)
+                            return sacmod.registrar_pdf(c2, caminho, f"venda_{m['venda']}.pdf", "robo", m.get("situacao") or "A", m)
                         finally:
                             c2.close()
                     r = await asyncio.to_thread(_registrar)
@@ -341,7 +359,7 @@ async def sincronizar(origem: str = "manual") -> dict:
             if len(baixar) > MAX_PDFS_POR_LEITURA:
                 res["erros"].append(f"Ficaram {len(baixar) - MAX_PDFS_POR_LEITURA} vendas para a próxima leitura.")
 
-            partes = [f"{res['novas']} venda(s) nova(s)"]
+            partes = [f"{res['novas']} orçamento(s) novo(s) (treino)" if aceita == "L" else f"{res['novas']} venda(s) nova(s)"]
             if res.get("auto_fabrica"):
                 partes.append(f"{res['auto_fabrica']} já enviada(s) à fábrica sozinha(s)")
             if res["canceladas"]:
@@ -412,7 +430,7 @@ async def importar_numeros(numeros: list) -> dict:
                         res.append({"venda": venda, "status": "nao_encontrada", "mensagem": "não encontrada no SAC"})
                         continue
                     sit = str(_campo(reg, "Situacao", "SITUACAO") or "").strip().upper()[:1]
-                    if sit == "L":
+                    if sit == "L" and not modo_treino():
                         res.append({"venda": venda, "status": "orcamento", "mensagem": "é orçamento (L) — não entra"})
                         continue
                     if sit == "C":
@@ -430,7 +448,7 @@ async def importar_numeros(numeros: list) -> dict:
                         def _registrar(caminho=tmp, m=meta):
                             c2 = get_conn()
                             try:
-                                return sacmod.registrar_pdf(c2, caminho, f"venda_{m['venda']}.pdf", "busca", "A", m)
+                                return sacmod.registrar_pdf(c2, caminho, f"venda_{m['venda']}.pdf", "busca", sit or "A", m)
                             finally:
                                 c2.close()
                         r = await asyncio.to_thread(_registrar)
