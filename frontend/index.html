@@ -3475,6 +3475,10 @@
           <div><label>Nº pedido (opcional)</label><input class="pinp" id="pdv-numero" placeholder="auto"></div>
           <div><label>Prazo de entrega</label><input class="pinp" type="date" id="pdv-prazo"></div>
         </div>
+        <label id="pdv-para-estoque-wrap" for="pdv-para-estoque" style="margin-top:10px;display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px dashed #0b7a75;border-radius:10px;cursor:pointer;text-transform:none;letter-spacing:0">
+          <input type="checkbox" id="pdv-para-estoque" style="width:20px;height:20px;margin-top:1px;flex:none">
+          <span><b>📦 Pedido para o estoque do cliente</b><br><span style="font-size:12px;opacity:.8">Já deixa o pedido marcado, e a produção não precisa marcar. Ele segue a produção normal e só entra no estoque do cliente <b>depois de produzido</b> (não vai para a Expedição).</span></span>
+        </label>
         <div style="margin-top:10px"><label>Observações</label><textarea class="pinp" id="pdv-obs" rows="2" placeholder="Ex.: arte, impressão, instruções..."></textarea></div>
       </div>
 
@@ -3490,7 +3494,7 @@
 
 <script src="js/cotacao.js?v=20261117-cubado2"></script>
 <script src="js/estoque-cliente.js?v=20261126-estcli6"></script>
-<script src="js/app.js?v=20261203-rel2"></script>
+<script src="js/app.js?v=20261203-pdv2"></script>
 <script src="js/sac.js?v=20261203-sac14"></script>
 <script src="js/autorefresh.js?v=20261126b"></script>
 <script>
