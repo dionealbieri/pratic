@@ -282,6 +282,59 @@ def sync_backup_completo(request: Request):
                         background=BackgroundTask(lambda: os.path.exists(zip_path) and os.remove(zip_path)))
 
 
+def _treino_guardar_progresso() -> dict:
+    """Lê as missões e o registro da Turma (treino_eventos / treino_missoes) antes da cópia."""
+    conn = get_conn()
+    try:
+        tem = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('treino_eventos','treino_missoes')")}
+        eventos, missoes = [], []
+        if "treino_eventos" in tem:
+            eventos = [dict(r) for r in conn.execute("""SELECT u.username, e.tipo, e.metodo, e.caminho, e.em
+                FROM treino_eventos e JOIN usuarios u ON u.id = e.usuario_id""")]
+        if "treino_missoes" in tem:
+            missoes = [dict(r) for r in conn.execute("""SELECT u.username, m.inicio
+                FROM treino_missoes m JOIN usuarios u ON u.id = m.usuario_id""")]
+        return {"eventos": eventos, "missoes": missoes}
+    except Exception as e:
+        print("treino: não consegui guardar o progresso:", e)
+        return {"eventos": [], "missoes": []}
+    finally:
+        conn.close()
+
+
+def _treino_devolver_progresso(prog: dict) -> int:
+    """Grava de volta o progresso guardado, ligando cada registro ao usuário pelo username.
+    Quem não existe no banco que chegou (ex.: usuário criado só no treino) fica de fora."""
+    if not prog or not (prog.get("eventos") or prog.get("missoes")):
+        return 0
+    from rotas import treino as treino_mod
+    conn = get_conn()
+    try:
+        treino_mod._tabelas(conn)
+        ids = {r["username"]: r["id"] for r in conn.execute("SELECT id, username FROM usuarios")}
+        conn.execute("DELETE FROM treino_eventos")
+        conn.execute("DELETE FROM treino_missoes")
+        pessoas = set()
+        for m in prog.get("missoes") or []:
+            uid = ids.get(m["username"])
+            if uid:
+                conn.execute("INSERT OR REPLACE INTO treino_missoes (usuario_id, inicio) VALUES (?, ?)", (uid, m["inicio"]))
+                pessoas.add(uid)
+        for e in prog.get("eventos") or []:
+            uid = ids.get(e["username"])
+            if uid:
+                conn.execute("INSERT INTO treino_eventos (usuario_id, tipo, metodo, caminho, em) VALUES (?, ?, ?, ?, ?)",
+                             (uid, e["tipo"], e["metodo"], e["caminho"], e["em"]))
+                pessoas.add(uid)
+        conn.commit()
+        return len(pessoas)
+    except Exception as e:
+        print("treino: não consegui devolver o progresso:", e)
+        return 0
+    finally:
+        conn.close()
+
+
 @app.post("/api/treino/atualizar-dados", include_in_schema=False)
 def treino_atualizar_dados(request: Request):
     """Botão "Atualizar dados" da faixa do treinamento: baixa o backup completo do
@@ -313,7 +366,13 @@ def treino_atualizar_dados(request: Request):
             os.remove(temp_up)
         raise HTTPException(status_code=502, detail=f"Não consegui falar com o servidor de origem ({origem}): {e.__class__.__name__}")
 
+    # Progresso da turma (missões e painel 📋 Turma) fica guardado: é do treino, não da origem.
+    # Guarda pelo username, porque o usuário pode ter outro id no banco que chega.
+    progresso = _treino_guardar_progresso()
+
     res = _restaurar_de_arquivo(temp_up, "sync.zip")
+
+    mantidos = _treino_devolver_progresso(progresso)
 
     # O banco novo veio com as sessões da origem: limpa e mantém o treinador logado
     conn = get_conn()
@@ -331,7 +390,8 @@ def treino_atualizar_dados(request: Request):
     finally:
         conn.close()
 
-    resp = JSONResponse({"mensagem": f"Dados copiados de {origem.split('//')[-1]} ({res.get('arquivos', 0)} arquivo(s)).",
+    resp = JSONResponse({"mensagem": f"Dados copiados de {origem.split('//')[-1]} ({res.get('arquivos', 0)} arquivo(s))."
+                                     + (f" Progresso das missões mantido para {mantidos} pessoa(s)." if mantidos else ""),
                          "quando": quando, "continua_logado": continua_logado})
     resp.delete_cookie(key=TREINO_COOKIE, path="/")
     if continua_logado:
