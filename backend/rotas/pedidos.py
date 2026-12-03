@@ -174,6 +174,9 @@ class PedidoIn(BaseModel):
     arquivo_nome: Optional[str] = None
     # Informações para a produção (saem em destaque na ficha). None = não enviado (mantém)
     info_producao: Optional[str] = None
+    # Criação (PDV): produzir para o estoque do cliente — ao terminar a produção, o pedido
+    # fica guardado no estoque do cliente em vez de ir para a Expedição
+    para_estoque_cliente: Optional[bool] = None
 
 
 def _gravar_info_producao(cur, pedido_id: int, texto: Optional[str], current_user: dict):
@@ -4206,6 +4209,16 @@ def criar_pedido(p: PedidoIn, current_user: dict = Depends(get_current_user)):
         (p.numero_pedido, p.cliente_id, (p.prazo_entrega or ""), p.vendedor, p.observacoes, p.acrescimo or 0, p.frete or 0, p.desconto_global or 0, 1 if p.precisa_pintura else 0))
     pedido_id = cur.lastrowid
     _gravar_info_producao(cur, pedido_id, p.info_producao, current_user)
+    if p.para_estoque_cliente:
+        # Mesma regra do botão da Produção (PUT /{id}/para-estoque): vendedor não marca
+        if current_user.get("role") == "comercial" or not (
+                current_user.get("role") == "gestor"
+                or verificar_permissao("producao", "criar", current_user)
+                or verificar_permissao("pedidos", "editar", current_user)
+                or verificar_permissao("pedidos", "criar", current_user)):
+            conn.close()
+            raise HTTPException(403, "Sem permissão para mandar o pedido para o estoque do cliente.")
+        cur.execute("UPDATE pedidos SET para_estoque_cliente=1 WHERE id=?", (pedido_id,))
     if not vincular_pedido(conn, pedido_id) and current_user.get("role") == "comercial":
         # Vendedor cadastrando/importando: sem vendedor reconhecido, o pedido fica com ele
         cur.execute("UPDATE pedidos SET vendedor_usuario_id=? WHERE id=?", (current_user["id"], pedido_id))
@@ -4234,7 +4247,8 @@ def criar_pedido(p: PedidoIn, current_user: dict = Depends(get_current_user)):
             pass
     conn.commit()
     conn.close()
-    return {"id": pedido_id, "mensagem": "Pedido criado", "alertas_estoque": alertas}
+    return {"id": pedido_id, "numero_pedido": p.numero_pedido, "mensagem": "Pedido criado",
+            "para_estoque_cliente": bool(p.para_estoque_cliente), "alertas_estoque": alertas}
 
 def _vendedor_pode_mexer(cur, ped, id: int, current_user: dict, acao: str):
     """Vendedor (Comercial) só edita/exclui o próprio pedido, ainda Aberto e sem produção lançada."""
