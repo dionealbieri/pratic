@@ -785,12 +785,13 @@ def status_robo() -> dict:
     finally:
         conn.close()
     configurado = bool((os.environ.get("SAC_USUARIO") or "").strip() and (os.environ.get("SAC_SENHA") or "").strip())
-    desligado, automatico, resumo = "", False, None
+    desligado, automatico, resumo, treino = "", False, None, False
     try:
         from rotas import sac_robo
         disponivel = getattr(sac_robo, "DISPONIVEL", False)
         desligado = sac_robo.motivo_desligado()
         automatico = sac_robo.automatico()
+        treino = sac_robo.modo_treino()
     except Exception:
         disponivel = False
     try:
@@ -801,7 +802,8 @@ def status_robo() -> dict:
             "importar_desde": cfg.get("sac_importar_desde") or datetime.date.today().isoformat(),
             "ultima_leitura": cfg.get("sac_ultima_leitura"), "ultimo_erro": cfg.get("sac_ultimo_erro"),
             "ultimo_resumo": resumo, "intervalo_min": 15,
-            "auto_fabrica": (cfg.get("sac_auto_fabrica") or "1") != "0"}
+            "auto_fabrica": (cfg.get("sac_auto_fabrica") or "1") != "0",
+            "modo": "treino" if treino else "operacao"}
 
 
 class ConfigIn(BaseModel):
