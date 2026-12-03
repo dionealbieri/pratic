@@ -179,10 +179,14 @@
       alert('A cópia automática ainda não está configurada.\n\nFalta a variável PRATIC_SYNC_TOKEN no Coolify (igual no app de treino e no app de teste).');
       return;
     }
-    if (!confirm('Copiar agora os dados de ' + d.origem + ' para o treinamento?\n\n' +
-                 '• Tudo o que foi feito aqui no treino será apagado e substituído.\n' +
+    if (!confirm('⚠️ ATUALIZAR DADOS DO TREINO\n\n' +
+                 'Copiar agora os dados de ' + d.origem + ' para o treinamento?\n\n' +
+                 '• APAGA tudo o que a turma fez aqui no treino: pedidos, lançamentos, baixas e decisões.\n' +
+                 '• Todos que estão no treino são desconectados (só você continua).\n' +
+                 '• O progresso das missões e o painel 📋 Turma são mantidos.\n' +
                  '• ' + d.origem + ' não é alterado (só é lido).\n' +
-                 '• Pode levar alguns minutos.')) return;
+                 '• Pode levar alguns minutos.\n\n' +
+                 'Dica: faça isso antes de começar uma turma, não no meio do treino.')) return;
     var ov = el('div', 'position:fixed;inset:0;z-index:2147483002;background:rgba(0,0,0,.7);display:flex;align-items:center;' +
       'justify-content:center;font:700 18px Arial,Helvetica,sans-serif;color:#fff;text-align:center;padding:20px',
       '🔄 Copiando os dados de ' + d.origem + '…\nNão feche esta tela.');

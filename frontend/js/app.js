@@ -6277,7 +6277,7 @@ async function gerarRelatorioAbertos() {
 
 function _relAbHtml(d, comItens, comProduto) {
   const r = d.resumo || {};
-  const card = (rot, val, cor) => `<div style="flex:1;min-width:120px;border:1px solid #ddd;border-radius:8px;padding:8px 10px">
+  const card = (rot, val, cor) => `<div style="flex:1;min-width:90px;border:1px solid #ddd;border-radius:8px;padding:8px 10px">
       <div style="font-size:10px;text-transform:uppercase;color:#666;letter-spacing:.4px">${rot}</div>
       <div style="font-size:20px;font-weight:700;color:${cor || '#111'}">${val}</div></div>`;
   const vendSel = document.getElementById('rel-ab-vendedor');
@@ -6369,7 +6369,7 @@ function imprimirRelatorioAbertos() {
   const titulo = 'Relatório de Pedidos em Aberto';
   const win = window.open('', '_blank');
   if (!win) { alert('O navegador bloqueou a janela de impressão. Libere pop-ups para este site.'); return; }
-  win.document.write(`<html><head><title>${titulo}</title><style>@page{size:A4;margin:0}body{font-family:Arial,sans-serif;margin:12mm 12mm 20mm 12mm;color:#111;-webkit-print-color-adjust:exact;print-color-adjust:exact}tr{page-break-inside:avoid}thead{display:table-header-group}.print-footer{position:fixed;bottom:8mm;left:12mm;right:12mm;border-top:1px solid #ddd;padding-top:6px;display:flex;justify-content:space-between;font-size:10px;color:#777;counter-increment:page}.page-number::after{content:counter(page)}</style></head><body>${_getEmpresaHeader(titulo)}${corpo}${typeof _getPrintFooter === 'function' ? _getPrintFooter() : ''}</body></html>`);
+  win.document.write(`<html><head><title>${titulo}</title><style>@page{size:A4;margin:12mm 12mm 18mm 12mm}body{font-family:Arial,sans-serif;margin:0;color:#111;-webkit-print-color-adjust:exact;print-color-adjust:exact}tr{page-break-inside:avoid}thead{display:table-header-group}</style></head><body>${_getEmpresaHeader(titulo)}${corpo}</body></html>`);
   win.document.close();
   setTimeout(() => win.print(), 500);
 }
