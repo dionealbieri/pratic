@@ -125,7 +125,9 @@
       st.title = r.ultimo_erro;
     } else {
       const res = r.ultimo_resumo || {};
-      st.innerHTML = '<span class="sac-dot" style="background:var(--success)"></span>' + (r.automatico ? 'Robô ativo (a cada 15 min)' : 'Robô manual')
+      st.innerHTML = '<span class="sac-dot" style="background:var(--success)"></span>'
+        + (r.modo === 'treino' ? '🎓 Treino: só orçamentos (L) dos últimos 7 dias · ' : '')
+        + (r.automatico ? 'Robô ativo (a cada 15 min)' : 'Robô manual')
         + (r.ultima_leitura ? ' · última leitura ' + dt(r.ultima_leitura) : '')
         + (res.novas != null ? ' · ' + res.novas + ' nova(s)' : '');
       if (res.erros && res.erros.length) st.title = res.erros.join('\n');
@@ -199,7 +201,9 @@
     }
     el.innerHTML = '<div style="display:flex;flex-direction:column;gap:12px">' + vs.map(v => {
       const editavel = aba === 'aguardando' && pode('decidir');
-      const tags = [`<span class="sac-tag ${v.situacao === 'C' ? 'sac-err' : 'sac-ok'}">Situação ${esc(v.situacao || '?')}</span>`];
+      const tags = [v.situacao === 'L'
+        ? '<span class="sac-tag sac-av" title="Orçamento no SAC: só existe no treinamento">Orçamento (L)</span>'
+        : `<span class="sac-tag ${v.situacao === 'C' ? 'sac-err' : 'sac-ok'}">Situação ${esc(v.situacao || '?')}</span>`];
       if (editavel) tags.push(v.itens_sem_vinculo ? `<span class="sac-tag sac-av">${v.itens_sem_vinculo} item(ns) sem vínculo</span>` : '<span class="sac-tag sac-ok">Todos os itens vinculados</span>');
       if (v.origem === 'manual') tags.push('<span class="sac-tag" style="background:var(--surface2);color:var(--muted)">PDF enviado à mão</span>');
       let acoes = '';
