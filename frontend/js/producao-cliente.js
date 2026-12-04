@@ -270,6 +270,10 @@
         <button type="button" class="btn btn-secondary" onclick="_pcliMostrar('relatorio')">← Voltar ao relatório</button>
       </div>
       ${(_redes || []).length ? `<div style="font-size:12px;margin-bottom:12px">Redes cadastradas: ${_redes.map(r => `<button type="button" class="btn btn-sm btn-secondary" style="margin:2px" onclick="_pcliRedes(${_esc(JSON.stringify(r.rede))})">🔗 ${_esc(r.rede)} (${r.unidades})</button>`).join('')}</div>` : ''}
+      <details style="margin-bottom:12px"><summary style="cursor:pointer;font-size:13px">📋 Ou cole a lista de CNPJs/CPFs das unidades</summary>
+        <textarea id="pcli-rede-docs" rows="5" style="width:100%;margin-top:8px" placeholder="Um por linha, com ou sem pontuação. Ex.: 61.117.570/0001-50"></textarea>
+        <button type="button" class="btn btn-primary" style="margin-top:6px" onclick="_pcliRedeCnpjs()">🔎 Buscar pelos CNPJs</button>
+      </details>
       <div id="pcli-rede-res"></div>`;
     if (nome) _pcliRedeBuscar();
   }
@@ -280,11 +284,27 @@
     res.innerHTML = '<p style="color:var(--muted,#999)">Buscando...</p>';
     try { _sug = await _get('/pedidos/redes/sugestao?termo=' + encodeURIComponent(nome)); }
     catch (e) { res.innerHTML = `<p style="color:var(--danger,#ef4444)">${_esc(e.message)}</p>`; return; }
-    const lista = _sug.clientes || [];
+    _pcliRedeLista(nome, _sug.clientes || [], '');
+  }
+  async function _pcliRedeCnpjs() {
+    const nome = (document.getElementById('pcli-rede-in').value || '').trim();
+    const res = document.getElementById('pcli-rede-res');
+    if (nome.length < 3) { res.innerHTML = '<p style="color:var(--warn,#f59e0b)">Digite primeiro o nome da rede (ex.: Calebito).</p>'; return; }
+    res.innerHTML = '<p style="color:var(--muted,#999)">Buscando...</p>';
+    let r;
+    try { r = await _call('/pedidos/redes/por-cnpj', 'POST', { texto: document.getElementById('pcli-rede-docs').value }); }
+    catch (e) { res.innerHTML = `<p style="color:var(--danger,#ef4444)">${_esc(e.message)}</p>`; return; }
+    const falta = r.nao_encontrados || [];
+    const aviso = `<div style="font-size:13px;margin-bottom:8px"><b>${r.clientes.length}</b> cliente(s) encontrados de <b>${r.total_lista}</b> documentos da lista.`
+      + (falta.length ? ` <span style="color:var(--warn,#f59e0b)">${falta.length} sem cadastro no sistema</span> (ainda não fizeram pedido pelo SAC): ${falta.map(_esc).join(' · ')}` : '') + '</div>';
+    _pcliRedeLista(nome, r.clientes, aviso);
+  }
+  function _pcliRedeLista(nome, lista, topo) {
+    const res = document.getElementById('pcli-rede-res');
     if (!lista.length) { res.innerHTML = '<p style="color:var(--muted,#999)">Nenhum cliente encontrado com esse nome. Você também pode colocar a rede direto no cadastro do cliente (campo “Rede / Grupo”).</p>'; return; }
     const MOT = { 'nome': 'nome', 'e-mail': 'e-mail', 'observação do pedido': 'obs. do pedido', 'nome no SAC': 'nome no SAC', 'já está na rede': 'já está na rede' };
     const td = 'style="padding:6px 8px;border-bottom:1px solid var(--border,#333);font-size:13px;vertical-align:top"';
-    res.innerHTML = `
+    res.innerHTML = (topo || '') + `
       <div style="font-size:12px;color:var(--muted,#999);margin-bottom:6px">Já vêm marcados os que têm o nome da rede no cadastro, no e-mail ou no nome do pedido no SAC. Os que só aparecem na observação do pedido vêm desmarcados: confira antes (pode ser outro cliente citado no pedido).</div>
       <div style="overflow:auto;max-height:52vh;border:1px solid var(--border,#333);border-radius:8px"><table style="width:100%;border-collapse:collapse">
         <thead><tr style="background:var(--surface2,#23272f)"><th ${td}><input type="checkbox" onchange="document.querySelectorAll('.pcli-rck').forEach(c=>c.checked=this.checked)"></th><th ${td}>Cliente</th><th ${td}>Cidade</th><th ${td}>E-mail</th><th ${td}>Pedidos</th><th ${td}>Encontrado por</th></tr></thead>
@@ -319,5 +339,5 @@
   }
 
   Object.assign(window, { abrirProducaoCliente, fecharProducaoCliente, _pcliPeriodo, _pcliBusca, _pcliEscolher, _pcliEscolherRede,
-    _pcliGerar, _pcliImprimir, _pcliExcel, _pcliRedes, _pcliRedeBuscar, _pcliRedeSalvar, _pcliMostrar });
+    _pcliGerar, _pcliImprimir, _pcliExcel, _pcliRedes, _pcliRedeBuscar, _pcliRedeCnpjs, _pcliRedeSalvar, _pcliMostrar });
 })();
