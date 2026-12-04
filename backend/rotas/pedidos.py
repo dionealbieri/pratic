@@ -141,6 +141,8 @@ class ClienteIn(BaseModel):
     observacoes: Optional[str] = None
     # 1 = cliente com estoque programado (deixamos estoque). None = não mexer.
     estoque_programado: Optional[int] = None
+    # Rede / grupo (ex.: "Calebito"). None = não mexer; "" = tirar da rede.
+    rede: Optional[str] = None
 
 class ItemPedidoIn(BaseModel):
     id: Optional[int] = None  # id do item já existente (edição): permite atualizar em vez de recriar
@@ -1291,8 +1293,10 @@ def criar_cliente(c: ClienteIn):
         (c.cnpj, c.razao_social, c.nome_fantasia, c.ie, c.email, c.telefone,
          c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf, c.observacoes,
          1 if c.estoque_programado else 0))
-    conn.commit()
     id = cur.lastrowid
+    if c.rede:
+        conn.execute("UPDATE pedidos_clientes SET rede=? WHERE id=?", (_rede_nome(c.rede), id))
+    conn.commit()
     conn.close()
     return {"id": id, "mensagem": "Cliente cadastrado"}
 
@@ -1307,6 +1311,8 @@ def atualizar_cliente(id: int, c: ClienteIn):
          c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf, c.observacoes, id))
     if c.estoque_programado is not None:
         conn.execute("UPDATE pedidos_clientes SET estoque_programado=? WHERE id=?", (1 if c.estoque_programado else 0, id))
+    if c.rede is not None:
+        conn.execute("UPDATE pedidos_clientes SET rede=? WHERE id=?", (_rede_nome(c.rede), id))
     conn.commit()
     conn.close()
     return {"mensagem": "Cliente atualizado"}
@@ -2706,12 +2712,133 @@ def ficha_cliente(cid: int, current_user: dict = Depends(get_current_user)):
         conn.close()
 
 
-@router.get("/clientes/{cid}/producao")
-def producao_do_cliente(cid: int, ini: Optional[str] = None, fim: Optional[str] = None,
-                        current_user: dict = Depends(get_current_user)):
-    """Produção de um cliente num período, pela DATA DA PRODUÇÃO (lançamentos da Produção
-    Diária ligados aos pedidos do cliente pelo número do pedido).
-    O vendedor (Comercial) vê só a produção dos pedidos dele."""
+def _rede_nome(v) -> Optional[str]:
+    """Nome da rede padronizado: sem espaços sobrando; vazio = sem rede."""
+    v = " ".join(str(v or "").split())
+    return v or None
+
+
+@router.get("/redes")
+def listar_redes(current_user: dict = Depends(get_current_user)):
+    """Redes cadastradas (clientes com várias unidades) e quantas unidades cada uma tem."""
+    conn = get_conn()
+    try:
+        return [dict(r) for r in conn.execute("""
+            SELECT rede, COUNT(*) AS unidades FROM pedidos_clientes
+            WHERE ativo = 1 AND COALESCE(TRIM(rede),'') <> ''
+            GROUP BY rede COLLATE NOCASE ORDER BY rede COLLATE NOCASE""").fetchall()]
+    finally:
+        conn.close()
+
+
+@router.get("/redes/sugestao")
+def sugerir_rede(termo: str, current_user: dict = Depends(get_current_user)):
+    """Unidades que PARECEM ser da rede: o termo no nome, no e-mail, nas observações
+    dos pedidos ou no nome do cliente no SAC. O gestor confirma antes de gravar."""
+    termo = " ".join((termo or "").split())
+    if len(termo) < 3:
+        raise HTTPException(400, "Digite pelo menos 3 letras do nome da rede")
+    like = f"%{termo}%"
+    conn = get_conn()
+    try:
+        motivos = {}
+        def marca(sql, params, motivo):
+            for (cid,) in conn.execute(sql, params).fetchall():
+                if cid:
+                    motivos.setdefault(cid, [])
+                    if motivo not in motivos[cid]:
+                        motivos[cid].append(motivo)
+        marca("SELECT id FROM pedidos_clientes WHERE ativo=1 AND (razao_social LIKE ? OR nome_fantasia LIKE ?)", [like, like], "nome")
+        marca("SELECT id FROM pedidos_clientes WHERE ativo=1 AND rede LIKE ?", [like], "já está na rede")
+        marca("SELECT id FROM pedidos_clientes WHERE ativo=1 AND email LIKE ?", [like], "e-mail")
+        marca("SELECT DISTINCT cliente_id FROM pedidos WHERE observacoes LIKE ? OR info_observacao LIKE ?", [like, like], "observação do pedido")
+        try:
+            marca("""SELECT DISTINCT pe.cliente_id FROM sac_vendas s JOIN pedidos pe ON pe.id = s.pedido_id
+                     WHERE s.cliente LIKE ?""", [like], "nome no SAC")
+        except Exception:
+            pass
+        if not motivos:
+            return {"termo": termo, "clientes": []}
+        marc = ",".join("?" * len(motivos))
+        out = []
+        for r in conn.execute(f"""
+            SELECT c.id, c.razao_social, c.nome_fantasia, c.cnpj, c.cidade, c.uf, c.email, c.rede,
+                   (SELECT COUNT(*) FROM pedidos p WHERE p.cliente_id = c.id) AS pedidos,
+                   (SELECT MAX(p.numero_pedido) FROM pedidos p WHERE p.cliente_id = c.id) AS ultimo_pedido
+            FROM pedidos_clientes c WHERE c.ativo = 1 AND c.id IN ({marc})
+            ORDER BY c.razao_social""", list(motivos)).fetchall():
+            d = dict(r)
+            d["motivos"] = motivos.get(d["id"], [])
+            # forte = nome/e-mail/nome no SAC/já na rede; fraco = só observação do pedido (pode ser outro cliente citado)
+            d["forte"] = any(m in ("nome", "e-mail", "nome no SAC", "já está na rede") for m in d["motivos"])
+            out.append(d)
+        return {"termo": termo, "clientes": out}
+    finally:
+        conn.close()
+
+
+class RedeDefinirIn(BaseModel):
+    rede: str
+    cliente_ids: List[int] = []      # ficam na rede
+    remover_ids: List[int] = []      # saem da rede
+
+
+@router.post("/redes/definir")
+def definir_rede(body: RedeDefinirIn, current_user: dict = Depends(get_current_user)):
+    """Grava quais clientes são unidades da rede. Quem edita clientes pode usar."""
+    if current_user.get("role") != "gestor" and not verificar_permissao("pedidos", "editar", current_user):
+        raise HTTPException(403, "Sem permissão para editar clientes")
+    rede = _rede_nome(body.rede)
+    if not rede:
+        raise HTTPException(400, "Informe o nome da rede")
+    conn = get_conn()
+    try:
+        for cid in set(body.cliente_ids):
+            conn.execute("UPDATE pedidos_clientes SET rede=? WHERE id=?", (rede, cid))
+        for cid in set(body.remover_ids) - set(body.cliente_ids):
+            conn.execute("UPDATE pedidos_clientes SET rede=NULL WHERE id=? AND rede = ? COLLATE NOCASE", (cid, rede))
+        conn.commit()
+        n = conn.execute("SELECT COUNT(*) FROM pedidos_clientes WHERE ativo=1 AND rede = ? COLLATE NOCASE", (rede,)).fetchone()[0]
+        return {"mensagem": f"Rede {rede}: {n} unidade(s)", "rede": rede, "unidades": n}
+    finally:
+        conn.close()
+
+
+def _producao_clientes(conn, ids, ini, fim, current_user):
+    """Lançamentos da Produção Diária (pela data da produção) dos pedidos destes clientes."""
+    filtro_vend, pv = "", []
+    if current_user.get("role") == "comercial":
+        filtro_vend, pv = " AND pe.vendedor_usuario_id = ?", [current_user["id"]]
+    marc = ",".join("?" * len(ids))
+    lanc = [dict(r) for r in conn.execute(f"""
+        SELECT pd.id AS lancamento_id, pd.data, pe.id AS pedido_id, pe.numero_pedido,
+               pe.cliente_id, COALESCE(NULLIF(TRIM(cl.nome_fantasia),''), cl.razao_social) AS unidade,
+               col.nome AS operador, m.nome AS maquina,
+               COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id) AS produto_id,
+               COALESCE(ep.nome, '(produto não informado)') AS produto,
+               CASE WHEN pdi.id IS NULL THEN pd.producao ELSE pdi.quantidade END AS quantidade
+        FROM producao_diaria pd
+        JOIN pedidos pe ON pe.numero_pedido = TRIM(pd.pedido_numero)
+        JOIN pedidos_clientes cl ON cl.id = pe.cliente_id
+        LEFT JOIN producao_diaria_itens pdi ON pdi.producao_diaria_id = pd.id
+        LEFT JOIN estoque_produtos ep ON ep.id = COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id)
+        LEFT JOIN colaboradores col ON col.id = pd.colaborador_id
+        LEFT JOIN maquinas m ON m.id = pd.maquina_id
+        WHERE pe.cliente_id IN ({marc}) AND date(pd.data) BETWEEN date(?) AND date(?){filtro_vend}
+        ORDER BY pd.data, pe.numero_pedido, pd.id""", list(ids) + [ini, fim] + pv).fetchall()]
+    for l in lanc:
+        l["quantidade"] = float(l["quantidade"] or 0)
+    return lanc
+
+
+@router.get("/producao-clientes")
+def producao_por_cliente(cid: Optional[int] = None, rede: Optional[str] = None, incluir_rede: bool = True,
+                         ini: Optional[str] = None, fim: Optional[str] = None,
+                         current_user: dict = Depends(get_current_user)):
+    """Produção de um cliente — ou de todas as unidades da rede dele — num período, pela
+    DATA DA PRODUÇÃO (lançamentos ligados aos pedidos pelo número do pedido).
+    Também lista os pedidos do período SEM produção lançada, para conferência.
+    O vendedor (Comercial) vê só os pedidos dele."""
     from datetime import date
     hoje = date.today()
     ini = (ini or hoje.replace(day=1).isoformat())[:10]
@@ -2720,64 +2847,102 @@ def producao_do_cliente(cid: int, ini: Optional[str] = None, fim: Optional[str] 
         ini, fim = fim, ini
     conn = get_conn()
     try:
-        cli = conn.execute("SELECT id, razao_social, nome_fantasia, cnpj, cidade, uf FROM pedidos_clientes WHERE id=?",
-                           (cid,)).fetchone()
-        if not cli:
-            raise HTTPException(404, "Cliente não encontrado")
-        filtro_vend, pv = "", []
-        if current_user.get("role") == "comercial":
-            filtro_vend, pv = " AND pe.vendedor_usuario_id = ?", [current_user["id"]]
-        lanc = [dict(r) for r in conn.execute(f"""
-            SELECT pd.id AS lancamento_id, pd.data, pe.id AS pedido_id, pe.numero_pedido,
-                   col.nome AS operador, m.nome AS maquina,
-                   COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id) AS produto_id,
-                   COALESCE(ep.nome, '(produto não informado)') AS produto,
-                   CASE WHEN pdi.id IS NULL THEN pd.producao ELSE pdi.quantidade END AS quantidade
-            FROM producao_diaria pd
-            JOIN pedidos pe ON pe.numero_pedido = TRIM(pd.pedido_numero)
-            LEFT JOIN producao_diaria_itens pdi ON pdi.producao_diaria_id = pd.id
-            LEFT JOIN estoque_produtos ep ON ep.id = COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id)
-            LEFT JOIN colaboradores col ON col.id = pd.colaborador_id
-            LEFT JOIN maquinas m ON m.id = pd.maquina_id
-            WHERE pe.cliente_id = ? AND date(pd.data) BETWEEN date(?) AND date(?){filtro_vend}
-            ORDER BY pd.data, pe.numero_pedido, pd.id""", [cid, ini, fim] + pv).fetchall()]
-        for l in lanc:
-            l["quantidade"] = float(l["quantidade"] or 0)
+        cli = None
+        if cid:
+            cli = conn.execute("SELECT id, razao_social, nome_fantasia, cnpj, cidade, uf, rede FROM pedidos_clientes WHERE id=?",
+                               (cid,)).fetchone()
+            if not cli:
+                raise HTTPException(404, "Cliente não encontrado")
+            cli = dict(cli)
+            if incluir_rede and _rede_nome(cli.get("rede")):
+                rede = cli["rede"]
+            else:
+                rede = None
+        rede = _rede_nome(rede)
+        if rede:
+            unidades = [dict(r) for r in conn.execute("""
+                SELECT id, razao_social, nome_fantasia, cnpj, cidade, uf FROM pedidos_clientes
+                WHERE ativo = 1 AND rede = ? COLLATE NOCASE ORDER BY razao_social""", (rede,)).fetchall()]
+            if cid and not any(u["id"] == cid for u in unidades):
+                unidades.append({k: cli[k] for k in ("id", "razao_social", "nome_fantasia", "cnpj", "cidade", "uf")})
+            if not unidades:
+                raise HTTPException(404, "Rede sem unidades")
+        elif cli:
+            unidades = [{k: cli[k] for k in ("id", "razao_social", "nome_fantasia", "cnpj", "cidade", "uf")}]
+        else:
+            raise HTTPException(400, "Escolha o cliente ou a rede")
+        ids = [u["id"] for u in unidades]
+        lanc = _producao_clientes(conn, ids, ini, fim, current_user)
 
-        por_produto, por_pedido, dias = {}, {}, set()
+        por_produto, por_pedido, por_unid, dias = {}, {}, {}, set()
         for l in lanc:
             dias.add(str(l["data"])[:10])
             g = por_produto.setdefault(l["produto"], {"produto": l["produto"], "quantidade": 0.0, "pedidos": set()})
             g["quantidade"] += l["quantidade"]
             g["pedidos"].add(l["numero_pedido"])
-            por_pedido.setdefault(l["pedido_id"], 0.0)
-            por_pedido[l["pedido_id"]] += l["quantidade"]
+            por_pedido[l["pedido_id"]] = por_pedido.get(l["pedido_id"], 0.0) + l["quantidade"]
+            u = por_unid.setdefault(l["cliente_id"], {"quantidade": 0.0, "pedidos": set()})
+            u["quantidade"] += l["quantidade"]
+            u["pedidos"].add(l["numero_pedido"])
+
+        sql_ped = """
+            SELECT p.id, p.numero_pedido, p.created_at, p.status, p.cliente_id,
+                   COALESCE(NULLIF(TRIM(cl.nome_fantasia),''), cl.razao_social) AS unidade,
+                   (SELECT COALESCE(SUM(i.quantidade),0) FROM pedidos_itens i
+                     LEFT JOIN estoque_produtos e2 ON e2.id = i.produto_id
+                     LEFT JOIN estoque_categorias c2 ON c2.id = e2.categoria_id
+                     WHERE i.pedido_id = p.id AND COALESCE(c2.tipo,'') <> 'revenda') AS qtd_pedida,
+                   (SELECT COALESCE(SUM(i.qtd_produzida),0) FROM pedidos_itens i WHERE i.pedido_id = p.id) AS qtd_produzida_total
+            FROM pedidos p JOIN pedidos_clientes cl ON cl.id = p.cliente_id """
         pedidos = []
         if por_pedido:
             marc = ",".join("?" * len(por_pedido))
-            for r in conn.execute(f"""
-                SELECT p.id, p.numero_pedido, p.created_at, p.status,
-                       (SELECT COALESCE(SUM(i.quantidade),0) FROM pedidos_itens i
-                         LEFT JOIN estoque_produtos e2 ON e2.id = i.produto_id
-                         LEFT JOIN estoque_categorias c2 ON c2.id = e2.categoria_id
-                         WHERE i.pedido_id = p.id AND COALESCE(c2.tipo,'') <> 'revenda') AS qtd_pedida,
-                       (SELECT COALESCE(SUM(i.qtd_produzida),0) FROM pedidos_itens i WHERE i.pedido_id = p.id) AS qtd_produzida_total
-                FROM pedidos p WHERE p.id IN ({marc}) ORDER BY p.numero_pedido""", list(por_pedido)).fetchall():
+            for r in conn.execute(sql_ped + f"WHERE p.id IN ({marc}) ORDER BY p.numero_pedido", list(por_pedido)).fetchall():
                 d = dict(r)
                 d["data_pedido"] = str(d.pop("created_at") or "")[:10]
                 d["produzido_periodo"] = por_pedido[d["id"]]
                 pedidos.append(d)
+
+        # Pedidos lançados no período que NÃO têm nenhuma produção lançada com o número deles
+        # (produzido sem lançamento, ou lançado com outro número) — para conferência.
+        filtro_vend, pv = "", []
+        if current_user.get("role") == "comercial":
+            filtro_vend, pv = " AND p.vendedor_usuario_id = ?", [current_user["id"]]
+        marc = ",".join("?" * len(ids))
+        sem_lanc = []
+        for r in conn.execute(sql_ped + f"""
+                WHERE p.cliente_id IN ({marc}) AND date(p.created_at) BETWEEN date(?) AND date(?)
+                  AND p.status NOT IN ('cancelado','orcamento')
+                  AND COALESCE(p.origem_estoque_cliente,0) = 0{filtro_vend}
+                  AND NOT EXISTS (SELECT 1 FROM producao_diaria pd WHERE TRIM(pd.pedido_numero) = p.numero_pedido)
+                ORDER BY p.numero_pedido""", ids + [ini, fim] + pv).fetchall():
+            d = dict(r)
+            d["data_pedido"] = str(d.pop("created_at") or "")[:10]
+            if float(d.get("qtd_pedida") or 0) > 0:
+                sem_lanc.append(d)
+
+        unid_out = []
+        for u in unidades:
+            x = por_unid.get(u["id"])
+            unid_out.append({**u, "quantidade": x["quantidade"] if x else 0.0, "pedidos": len(x["pedidos"]) if x else 0})
+        unid_out.sort(key=lambda u: (-u["quantidade"], u["razao_social"] or ""))
         prods = sorted(({"produto": g["produto"], "quantidade": g["quantidade"], "pedidos": len(g["pedidos"])}
                         for g in por_produto.values()), key=lambda g: -g["quantidade"])
-        c = dict(cli)
         return {
-            "cliente": c, "ini": ini, "fim": fim,
+            "cliente": cli, "rede": rede, "ini": ini, "fim": fim, "unidades": unid_out,
             "resumo": {"total": sum(l["quantidade"] for l in lanc), "pedidos": len(por_pedido),
-                       "dias": len(dias), "lancamentos": len({l["lancamento_id"] for l in lanc})},
-            "por_produto": prods, "pedidos": pedidos, "lancamentos": lanc,
+                       "dias": len(dias), "lancamentos": len({l["lancamento_id"] for l in lanc}),
+                       "unidades": len(unidades), "unidades_com_producao": len(por_unid)},
+            "por_produto": prods, "pedidos": pedidos, "lancamentos": lanc, "sem_lancamento": sem_lanc,
         }
     finally:
         conn.close()
+
+
+@router.get("/clientes/{cid}/producao")
+def producao_do_cliente(cid: int, ini: Optional[str] = None, fim: Optional[str] = None, incluir_rede: bool = True,
+                        current_user: dict = Depends(get_current_user)):
+    return producao_por_cliente(cid=cid, incluir_rede=incluir_rede, ini=ini, fim=fim, current_user=current_user)
 
 
 @router.get("/clientes-novos")
