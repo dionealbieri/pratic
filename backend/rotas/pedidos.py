@@ -2706,6 +2706,80 @@ def ficha_cliente(cid: int, current_user: dict = Depends(get_current_user)):
         conn.close()
 
 
+@router.get("/clientes/{cid}/producao")
+def producao_do_cliente(cid: int, ini: Optional[str] = None, fim: Optional[str] = None,
+                        current_user: dict = Depends(get_current_user)):
+    """Produção de um cliente num período, pela DATA DA PRODUÇÃO (lançamentos da Produção
+    Diária ligados aos pedidos do cliente pelo número do pedido).
+    O vendedor (Comercial) vê só a produção dos pedidos dele."""
+    from datetime import date
+    hoje = date.today()
+    ini = (ini or hoje.replace(day=1).isoformat())[:10]
+    fim = (fim or hoje.isoformat())[:10]
+    if fim < ini:
+        ini, fim = fim, ini
+    conn = get_conn()
+    try:
+        cli = conn.execute("SELECT id, razao_social, nome_fantasia, cnpj, cidade, uf FROM pedidos_clientes WHERE id=?",
+                           (cid,)).fetchone()
+        if not cli:
+            raise HTTPException(404, "Cliente não encontrado")
+        filtro_vend, pv = "", []
+        if current_user.get("role") == "comercial":
+            filtro_vend, pv = " AND pe.vendedor_usuario_id = ?", [current_user["id"]]
+        lanc = [dict(r) for r in conn.execute(f"""
+            SELECT pd.id AS lancamento_id, pd.data, pe.id AS pedido_id, pe.numero_pedido,
+                   col.nome AS operador, m.nome AS maquina,
+                   COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id) AS produto_id,
+                   COALESCE(ep.nome, '(produto não informado)') AS produto,
+                   CASE WHEN pdi.id IS NULL THEN pd.producao ELSE pdi.quantidade END AS quantidade
+            FROM producao_diaria pd
+            JOIN pedidos pe ON pe.numero_pedido = TRIM(pd.pedido_numero)
+            LEFT JOIN producao_diaria_itens pdi ON pdi.producao_diaria_id = pd.id
+            LEFT JOIN estoque_produtos ep ON ep.id = COALESCE(pdi.produto_estoque_id, pd.produto_estoque_id)
+            LEFT JOIN colaboradores col ON col.id = pd.colaborador_id
+            LEFT JOIN maquinas m ON m.id = pd.maquina_id
+            WHERE pe.cliente_id = ? AND date(pd.data) BETWEEN date(?) AND date(?){filtro_vend}
+            ORDER BY pd.data, pe.numero_pedido, pd.id""", [cid, ini, fim] + pv).fetchall()]
+        for l in lanc:
+            l["quantidade"] = float(l["quantidade"] or 0)
+
+        por_produto, por_pedido, dias = {}, {}, set()
+        for l in lanc:
+            dias.add(str(l["data"])[:10])
+            g = por_produto.setdefault(l["produto"], {"produto": l["produto"], "quantidade": 0.0, "pedidos": set()})
+            g["quantidade"] += l["quantidade"]
+            g["pedidos"].add(l["numero_pedido"])
+            por_pedido.setdefault(l["pedido_id"], 0.0)
+            por_pedido[l["pedido_id"]] += l["quantidade"]
+        pedidos = []
+        if por_pedido:
+            marc = ",".join("?" * len(por_pedido))
+            for r in conn.execute(f"""
+                SELECT p.id, p.numero_pedido, p.created_at, p.status,
+                       (SELECT COALESCE(SUM(i.quantidade),0) FROM pedidos_itens i
+                         LEFT JOIN estoque_produtos e2 ON e2.id = i.produto_id
+                         LEFT JOIN estoque_categorias c2 ON c2.id = e2.categoria_id
+                         WHERE i.pedido_id = p.id AND COALESCE(c2.tipo,'') <> 'revenda') AS qtd_pedida,
+                       (SELECT COALESCE(SUM(i.qtd_produzida),0) FROM pedidos_itens i WHERE i.pedido_id = p.id) AS qtd_produzida_total
+                FROM pedidos p WHERE p.id IN ({marc}) ORDER BY p.numero_pedido""", list(por_pedido)).fetchall():
+                d = dict(r)
+                d["data_pedido"] = str(d.pop("created_at") or "")[:10]
+                d["produzido_periodo"] = por_pedido[d["id"]]
+                pedidos.append(d)
+        prods = sorted(({"produto": g["produto"], "quantidade": g["quantidade"], "pedidos": len(g["pedidos"])}
+                        for g in por_produto.values()), key=lambda g: -g["quantidade"])
+        c = dict(cli)
+        return {
+            "cliente": c, "ini": ini, "fim": fim,
+            "resumo": {"total": sum(l["quantidade"] for l in lanc), "pedidos": len(por_pedido),
+                       "dias": len(dias), "lancamentos": len({l["lancamento_id"] for l in lanc})},
+            "por_produto": prods, "pedidos": pedidos, "lancamentos": lanc,
+        }
+    finally:
+        conn.close()
+
+
 @router.get("/clientes-novos")
 def clientes_novos(mes: str = "", current_user: dict = Depends(get_current_user)):
     """Painel do Gestor: clientes que fizeram o PRIMEIRO pedido no mês, por vendedor, e a série dos últimos 6 meses."""
