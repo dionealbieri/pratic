@@ -8141,7 +8141,7 @@ async function loadClientes() {
   const tbody=document.getElementById('ped-clientes-tbody');
   if(!tbody) return;
   tbody.innerHTML=rows.map(c=>`<tr>
-    <td><strong>${c.razao_social}</strong>${c.estoque_programado ? ' <span class="pill pill-warn" title="Cliente com estoque programado" style="font-size:11px">📦 Estoque</span>' : ''}</td>
+    <td><strong>${c.razao_social}</strong>${c.estoque_programado ? ' <span class="pill pill-warn" title="Cliente com estoque programado" style="font-size:11px">📦 Estoque</span>' : ''}${c.rede ? ` <span class="pill" title="Unidade da rede ${_escHtml(c.rede)}" style="font-size:11px;background:rgba(59,130,246,.18);color:var(--accent2)">🔗 ${_escHtml(c.rede)}</span>` : ''}</td>
     <td>${nomeFantasiaCurto(c)}</td>
     <td>${c.cnpj?c.cnpj.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/,'$1.$2.$3/$4-$5'):'—'}</td>
     <td>${c.cidade?c.cidade+'/'+c.uf:'—'}</td>
@@ -8263,10 +8263,17 @@ async function confirmarLimpeza() {
 }
 window.confirmarLimpeza = confirmarLimpeza;
 
+// Sugestões do campo "Rede / Grupo" no cadastro do cliente (redes já usadas)
+async function _cliRedesDatalist(){
+  const dl=document.getElementById('cli-rede-dl'); if(!dl) return;
+  try { const r=await api('/pedidos/redes'); dl.innerHTML=r.map(x=>`<option value="${_escHtml(x.rede)}">`).join(''); } catch(e){}
+}
 function openModalCliente(){
   ['cnpj','razao','fantasia','ie','email','telefone','cep','numero','logradouro','bairro','complemento','cidade','uf','obs'].forEach(f=>{const el=document.getElementById('cli-'+f);if(el)el.value='';});
   document.getElementById('cli-id').value='';
   const ckEp=document.getElementById('cli-estoque-programado'); if(ckEp) ckEp.checked=false;
+  const elRede=document.getElementById('cli-rede'); if(elRede) elRede.value='';
+  _cliRedesDatalist();
   document.getElementById('modal-cli-title').textContent='Cadastrar Cliente';
   openModal('modal-cliente');
 }
@@ -8279,6 +8286,8 @@ async function editCliente(id) {
   setV('numero',c.numero);setV('logradouro',c.logradouro);setV('bairro',c.bairro);
   setV('complemento',c.complemento);setV('cidade',c.cidade);setV('uf',c.uf);setV('obs',c.observacoes);
   const ckEp=document.getElementById('cli-estoque-programado'); if(ckEp) ckEp.checked=!!c.estoque_programado;
+  setV('rede',c.rede);
+  _cliRedesDatalist();
   document.getElementById('modal-cli-title').textContent='Editar Cliente';
   openModal('modal-cliente');
 }
@@ -8330,6 +8339,7 @@ async function salvarCliente() {
   const fantasia = (getV('fantasia').trim()) || _abreviarRazao(getV('razao'));
   const body={cnpj:getV('cnpj').replace(/\D/g,''),razao_social:getV('razao'),nome_fantasia:fantasia,ie:getV('ie'),email:getV('email'),telefone:getV('telefone'),cep:getV('cep').replace(/\D/g,''),logradouro:getV('logradouro'),numero:getV('numero'),complemento:getV('complemento'),bairro:getV('bairro'),cidade:getV('cidade'),uf:getV('uf'),observacoes:getV('obs')};
   const ckEp=document.getElementById('cli-estoque-programado'); if(ckEp) body.estoque_programado = ckEp.checked ? 1 : 0;
+  const elRede=document.getElementById('cli-rede'); if(elRede) body.rede = elRede.value.trim();
   if(!body.razao_social){showAlert('Informe a razão social','danger');return;}
   const id=getV('id');
   try {
