@@ -8147,6 +8147,7 @@ async function loadClientes() {
     <td>${c.cidade?c.cidade+'/'+c.uf:'—'}</td>
     <td>${c.total_pedidos||0}</td>
     <td class="flex gap-2">
+      <button class="btn btn-sm btn-secondary" title="Produção deste cliente no período" onclick="abrirProducaoCliente(${c.id}, ${JSON.stringify(c.nome_fantasia || c.razao_social || '').replace(/"/g, '&quot;')})">🏭 Produção</button>
       ${temPermissao('pedidos', 'editar') ? `<button class="btn btn-sm btn-secondary" onclick="editCliente(${c.id})">Editar</button>` : ''}
       ${temPermissao('pedidos', 'deletar') ? `<button class="btn btn-sm btn-danger" onclick="deletarCliente(${c.id})">✕</button>` : ''}
     </td>
