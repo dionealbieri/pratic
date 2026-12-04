@@ -8147,6 +8147,7 @@ async function loadClientes() {
     <td>${c.cidade?c.cidade+'/'+c.uf:'—'}</td>
     <td>${c.total_pedidos||0}</td>
     <td class="flex gap-2">
+      <button class="btn btn-sm btn-secondary" title="Produção deste cliente no período" onclick="abrirProducaoCliente(${c.id}, ${JSON.stringify(c.nome_fantasia || c.razao_social || '').replace(/"/g, '&quot;')})">🏭 Produção</button>
       ${temPermissao('pedidos', 'editar') ? `<button class="btn btn-sm btn-secondary" onclick="editCliente(${c.id})">Editar</button>` : ''}
       ${temPermissao('pedidos', 'deletar') ? `<button class="btn btn-sm btn-danger" onclick="deletarCliente(${c.id})">✕</button>` : ''}
     </td>
@@ -13701,6 +13702,9 @@ async function abrirPDV(){
   document.getElementById('pdv-cliente-list').style.display='none';
   ['pdv-acr','pdv-fre','pdv-dgl'].forEach(id=>{ const e=document.getElementById(id); if(e) e.value=0; });
   ['pdv-numero','pdv-prazo','pdv-obs','pdv-busca-prod'].forEach(id=>{ const e=document.getElementById(id); if(e) e.value=''; });
+  { const pe=document.getElementById('pdv-para-estoque'), pw=document.getElementById('pdv-para-estoque-wrap');
+    if(pe) pe.checked=false;
+    if(pw) pw.style.display=(window.usuarioLogado && window.usuarioLogado.role==='comercial')?'none':'flex'; }
   document.getElementById('pdv-vendedor').textContent = (window.usuarioLogado && window.usuarioLogado.nome) ? window.usuarioLogado.nome : 'Usuário logado';
   ov.style.display='flex'; document.body.style.overflow='hidden';
   try{
@@ -13832,12 +13836,13 @@ async function finalizarPDV(){
     desconto_global: +document.getElementById('pdv-dgl').value||0,
     itens: itens.map(i=>({produto_id:i.pid, descricao:i.nome, quantidade:i.qtd, unidade:i.unidade||'und', valor_unitario:i.vunit, desconto:i.desc})),
     parcelas: pdvParcelas.filter(p=>(p.valor||0)>0 || p.venc).map(p=>({forma_pagamento:p.forma, vencimento:p.venc||'', valor:p.valor||0})),
+    para_estoque_cliente: !!(document.getElementById('pdv-para-estoque')||{}).checked,
   };
   const btn=document.getElementById('pdv-finalizar');
   try{
     if(btn){ btn.disabled=true; btn.textContent='Salvando...'; }
     const r=await api('/pedidos/','POST',payload);
-    showAlert('Pedido '+(r.numero_pedido||'')+' criado!');
+    showAlert('Pedido '+(r.numero_pedido||'')+' criado!'+(r.para_estoque_cliente?' Marcado para o estoque do cliente: entra no estoque depois de produzido.':''));
     fecharPDV();
     if(typeof loadPedidos==='function'){ try{ loadPedidos(); }catch(e){} }
   }catch(e){ pdvToast(e.message||'Erro ao salvar pedido','danger'); }
