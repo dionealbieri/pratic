@@ -2953,6 +2953,12 @@
         <input type="text" id="cli-obs">
       </div>
       <div class="form-group" style="grid-column:1/-1">
+        <label>🔗 Rede / Grupo</label>
+        <input type="text" id="cli-rede" list="cli-rede-dl" placeholder="Ex.: Calebito — deixe vazio se não for de rede">
+        <datalist id="cli-rede-dl"></datalist>
+        <div style="font-size:11px;color:var(--muted)">Para unidades com CNPJ próprio que a produção trata como um cliente só. O relatório “Produção por cliente” junta todas as unidades da mesma rede.</div>
+      </div>
+      <div class="form-group" style="grid-column:1/-1">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px"><input type="checkbox" id="cli-estoque-programado" style="width:18px;height:18px"> 📦 Cliente com estoque programado</label>
         <div style="font-size:11px;color:var(--muted)">Marque só para os clientes em que produzimos e deixamos estoque guardado. Só eles aparecem em “Estoque dos meus clientes” no portal do vendedor.</div>
       </div>
@@ -3495,8 +3501,8 @@
 
 <script src="js/cotacao.js?v=20261117-cubado2"></script>
 <script src="js/estoque-cliente.js?v=20261126-estcli6"></script>
-<script src="js/producao-cliente.js?v=20261204-pcli1"></script>
-<script src="js/app.js?v=20261204-pcli1"></script>
+<script src="js/producao-cliente.js?v=20261204-pcli2"></script>
+<script src="js/app.js?v=20261204-pcli2"></script>
 <script src="js/sac.js?v=20261203-sac14"></script>
 <script src="js/autorefresh.js?v=20261126b"></script>
 <script>
