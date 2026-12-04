@@ -2777,6 +2777,54 @@ def sugerir_rede(termo: str, current_user: dict = Depends(get_current_user)):
         conn.close()
 
 
+class RedeCnpjsIn(BaseModel):
+    texto: str   # CNPJs/CPFs colados (um por linha, com ou sem pontuação)
+
+
+@router.post("/redes/por-cnpj")
+def rede_por_cnpj(body: RedeCnpjsIn, current_user: dict = Depends(get_current_user)):
+    """Acha os clientes cadastrados a partir de uma lista de CNPJs/CPFs colada pelo gestor
+    (ex.: a lista de documentos das unidades Calebito). Devolve os encontrados e os que
+    não têm cadastro no sistema."""
+    import re as _re
+    docs, vistos = [], set()
+    for bruto in _re.split(r"[\n;,\t]+|\s{2,}", body.texto or ""):
+        d = _re.sub(r"\D", "", bruto)
+        if len(d) in (13, 10):          # zero da frente perdido na planilha
+            d = "0" + d
+        if len(d) in (11, 14) and d not in vistos:
+            vistos.add(d)
+            docs.append((bruto.strip(), d))
+    if not docs:
+        raise HTTPException(400, "Nenhum CNPJ ou CPF válido no texto")
+    conn = get_conn()
+    try:
+        por_doc = {}
+        for r in conn.execute("""
+            SELECT c.id, c.razao_social, c.nome_fantasia, c.cnpj, c.cidade, c.uf, c.email, c.rede,
+                   (SELECT COUNT(*) FROM pedidos p WHERE p.cliente_id = c.id) AS pedidos,
+                   (SELECT MAX(p.numero_pedido) FROM pedidos p WHERE p.cliente_id = c.id) AS ultimo_pedido
+            FROM pedidos_clientes c WHERE c.ativo = 1 AND COALESCE(c.cnpj,'') <> ''""").fetchall():
+            d = "".join(ch for ch in str(r["cnpj"]) if ch.isdigit())
+            if len(d) in (13, 10):      # cadastro salvo sem o zero da frente
+                d = "0" + d
+            if d:
+                por_doc.setdefault(d, []).append(dict(r))
+        achados, faltando, ids = [], [], set()
+        for bruto, d in docs:
+            lst = por_doc.get(d, [])
+            if not lst:
+                faltando.append(bruto)
+            for c in lst:
+                if c["id"] not in ids:
+                    ids.add(c["id"])
+                    achados.append({**c, "motivos": ["CNPJ da lista"], "forte": True})
+        return {"clientes": sorted(achados, key=lambda c: c["razao_social"] or ""), "nao_encontrados": faltando,
+                "total_lista": len(docs)}
+    finally:
+        conn.close()
+
+
 class RedeDefinirIn(BaseModel):
     rede: str
     cliente_ids: List[int] = []      # ficam na rede
@@ -2892,7 +2940,10 @@ def producao_por_cliente(cid: Optional[int] = None, rede: Optional[str] = None, 
                      LEFT JOIN estoque_produtos e2 ON e2.id = i.produto_id
                      LEFT JOIN estoque_categorias c2 ON c2.id = e2.categoria_id
                      WHERE i.pedido_id = p.id AND COALESCE(c2.tipo,'') <> 'revenda') AS qtd_pedida,
-                   (SELECT COALESCE(SUM(i.qtd_produzida),0) FROM pedidos_itens i WHERE i.pedido_id = p.id) AS qtd_produzida_total
+                   (SELECT COALESCE(SUM(i.qtd_produzida),0) FROM pedidos_itens i
+                     LEFT JOIN estoque_produtos e3 ON e3.id = i.produto_id
+                     LEFT JOIN estoque_categorias c3 ON c3.id = e3.categoria_id
+                     WHERE i.pedido_id = p.id AND COALESCE(c3.tipo,'') <> 'revenda') AS qtd_produzida_total
             FROM pedidos p JOIN pedidos_clientes cl ON cl.id = p.cliente_id """
         pedidos = []
         if por_pedido:
