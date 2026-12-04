@@ -1705,6 +1705,10 @@ def _migrar_transportadoras(conn):
     cols_cli = [r[1] for r in conn.execute("PRAGMA table_info(pedidos_clientes)").fetchall()]
     if "estoque_programado" not in cols_cli:
         conn.execute("ALTER TABLE pedidos_clientes ADD COLUMN estoque_programado INTEGER DEFAULT 0")
+    # Rede / grupo do cliente (ex.: "Calebito"): várias unidades com CNPJ próprio que a
+    # produção trata como um cliente só. Usado no relatório "Produção por cliente".
+    if "rede" not in cols_cli:
+        conn.execute("ALTER TABLE pedidos_clientes ADD COLUMN rede TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS sistema_migracoes (
         chave TEXT PRIMARY KEY, aplicada_em TEXT DEFAULT (datetime('now','localtime')))""")
     chave = "transportadoras_importar_nomes_v1"
