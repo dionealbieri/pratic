@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="css/common.css?v=20261109c">
 <script src="/js/cotacao.js?v=20261117-cubado2"></script>
 <script src="/js/estoque-cliente.js?v=20261126-estcli6"></script>
+<script src="/js/producao-cliente.js?v=20261204-pcli1"></script>
 <style>
   body {
     display: flex !important;
@@ -1649,7 +1650,8 @@ async function mpAbrirFicha(cid) {
   document.getElementById('mp-ficha-tit').innerHTML = `🏢 ${esc(c.razao_social || '')}${r.pedidos === 1 ? ' <span class="mp-novo">CLIENTE NOVO</span>' : ''}`;
   const info = [c.nome_fantasia, c.cnpj, [c.cidade, c.uf].filter(Boolean).join('/'), c.telefone, c.email].filter(Boolean).map(esc).join(' · ');
   const mini = (l, v) => `<div class="mp-metrica"><div class="l">${l}</div><div class="v" style="font-size:20px">${v}</div></div>`;
-  corpo.innerHTML = `<div style="font-size:13px;color:var(--muted);margin-bottom:12px">${info || '—'}</div>
+  corpo.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px"><div style="font-size:13px;color:var(--muted);flex:1">${info || '—'}</div>
+    <button class="btn btn-sm btn-secondary" onclick="abrirProducaoCliente(${Number(cid)}, ${esc(JSON.stringify(c.nome_fantasia || c.razao_social || ''))})">🏭 Produção no período</button></div>
     <div class="mp-metricas" style="padding:0;margin-bottom:14px">
       ${mini('Pedidos', r.pedidos || 0)}${mini('Total comprado', fmtBRL(r.valor_total))}${mini('Ticket médio', fmtBRL(r.ticket_medio))}
       ${mini('Primeiro / último', `${r.primeiro ? fmtDate(r.primeiro) : '—'}<div style="font-size:13px;color:var(--muted)">${r.ultimo ? fmtDate(r.ultimo) : ''}</div>`)}
