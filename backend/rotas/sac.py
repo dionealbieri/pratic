@@ -29,7 +29,7 @@ from auth_utils import get_current_user
 
 router = APIRouter()
 
-DESTINOS = ("aguardando", "fabrica", "terceirizado", "ignorado", "cancelado")
+DESTINOS = ("aguardando", "fabrica", "estoque", "terceirizado", "ignorado", "cancelado")
 
 
 def _so_gestor(current_user: dict = Depends(get_current_user)):
@@ -107,7 +107,7 @@ def tabelas(conn):
         venda TEXT PRIMARY KEY,              -- nº da venda no SAC (= nº do pedido no PRATIC)
         cliente TEXT, vendedor TEXT, total REAL, lancamento TEXT,
         situacao TEXT,                       -- última situação lida no SAC: A / L / C
-        destino TEXT DEFAULT 'aguardando',   -- aguardando | fabrica | terceirizado | ignorado | cancelado
+        destino TEXT DEFAULT 'aguardando',   -- aguardando | fabrica | estoque | terceirizado | ignorado | cancelado
         pedido_id INTEGER,
         arquivo TEXT,                        -- PDF guardado em banco/sac_pdfs
         dados_json TEXT,                     -- o que foi lido do PDF (cliente, itens com código)
@@ -348,6 +348,65 @@ def _sincronizar_com_pedidos(conn):
     conn.commit()
 
 
+# ─── estoque do cliente: venda do SAC que é RETIRADA do estoque guardado ──────
+def _cliente_da_venda(conn, dados) -> Optional[int]:
+    from rotas.pedidos import cliente_por_documento
+    cli = dados.get("cliente") or {}
+    return cliente_por_documento(conn, cli.get("cnpj"), cli.get("razao_social"))
+
+
+def _estoque_da_venda(conn, r) -> dict:
+    """{indice do item: estoque do cliente/rede para o produto dele} — só itens ligados a produto com saldo."""
+    from rotas.pedidos import estoque_do_produto
+    try:
+        dados = json.loads(r["dados_json"] or "{}")
+    except ValueError:
+        return {}
+    cid = _cliente_da_venda(conn, dados)
+    if not cid:
+        return {}
+    depara = {d["chave"]: d for d in conn.execute("SELECT * FROM sac_depara")}
+    out = {}
+    for i, it in enumerate(dados.get("itens") or []):
+        d = depara.get(chave_produto(it.get("descricao")))
+        if not d or d["terceirizado"] or not d["produto_id"]:
+            continue
+        e = estoque_do_produto(conn, cid, d["produto_id"])
+        if e["saldo"] > 0:
+            e["cliente_id"] = cid
+            out[i] = e
+    return out
+
+
+def _marcar_estoque(conn, v: dict):
+    """Caixa: item da venda que o cliente (ou a rede) já tem guardado ganha o aviso do saldo."""
+    from rotas.pedidos import estoque_do_produto
+    if v.get("pedido_id"):
+        return
+    try:
+        dados = json.loads((conn.execute("SELECT dados_json FROM sac_vendas WHERE venda=?", (v["venda"],)).fetchone()
+                            or {"dados_json": "{}"})["dados_json"] or "{}")
+    except ValueError:
+        return
+    cid = _cliente_da_venda(conn, dados)
+    if not cid:
+        return
+    tem = False
+    for it in v.get("itens") or []:
+        pid = it.get("produto_id") if it.get("vinculo") == "produto" else None
+        pid = pid or it.get("sugestao_id")
+        if not pid:
+            continue
+        e = estoque_do_produto(conn, cid, pid)
+        if e["saldo"] > 0:
+            e["produto_id"] = pid
+            it["estoque"] = e
+            tem = True
+    if tem:
+        rede = next((it["estoque"]["rede"] for it in v["itens"] if it.get("estoque")), None)
+        v["estoque_cliente"] = {"cliente_id": cid, "rede": rede}
+
+
 # ─── rotas ───────────────────────────────────────────────────────────────────
 # Abas de histórico (fábrica, terceirizados, ignorados, cancelados) mostram só um período,
 # senão a contagem e a lista crescem sem parar. "Aguardando" e cancelamentos pendentes
@@ -401,6 +460,9 @@ def caixa(aba: str = "aguardando", periodo: int = 7, busca: str = "",
         nomes = {p["id"]: p["nome"] for p in produtos}
         hist = _historico(conn, set(nomes)) if aba == "aguardando" else {}
         vendas = [_montar(conn, r, depara, produtos, nomes, hist) for r in rows]
+        if aba == "aguardando":
+            for v in vendas:
+                _marcar_estoque(conn, v)
         alertas = [_montar(conn, r, depara, produtos, nomes) for r in conn.execute(
             """SELECT * FROM sac_vendas WHERE situacao='C' AND cancel_resolvido=0 AND cancelado_em IS NOT NULL
                ORDER BY cancelado_em DESC""")]
@@ -664,6 +726,10 @@ async def decidir_automatico(conn, venda: str) -> str:
     ds = [depara.get(chave_produto(it.get("descricao"))) for it in itens]
     if any(d is None for d in ds):
         return ""
+    if _estoque_da_venda(conn, r):
+        # o cliente (ou a rede) tem este copo guardado: não produz de novo sozinho —
+        # fica na caixa para o Estoque/gestor decidir se baixa do estoque
+        return ""
     if all(d["terceirizado"] for d in ds):
         conn.execute("""UPDATE sac_vendas SET destino='terceirizado', decidido_por='automático', decidido_em=?, atualizado_em=?
                         WHERE venda=?""", (_agora(), _agora(), venda))
@@ -696,7 +762,7 @@ async def enviar_fabrica(venda: str, body: FabricaIn, current_user: dict = Depen
         r = conn.execute("SELECT * FROM sac_vendas WHERE venda=?", (venda,)).fetchone()
         if not r:
             raise HTTPException(404, "Venda não encontrada")
-        if r["destino"] == "fabrica" and r["pedido_id"]:
+        if r["destino"] in ("fabrica", "estoque") and r["pedido_id"]:
             return {"status": "ja_enviada", "pedido_id": r["pedido_id"]}
         if r["situacao"] == "C":
             raise HTTPException(400, "Esta venda está cancelada no SAC.")
@@ -722,6 +788,159 @@ async def enviar_fabrica(venda: str, body: FabricaIn, current_user: dict = Depen
     return {"status": res["status"], "pedido_id": pid, "qtd_itens": res.get("qtd_itens")}
 
 
+class BaixaItemIn(BaseModel):
+    indice: int                          # posição do item na venda (como aparece na caixa)
+    descricao: str                       # linha do estoque do cliente (descrição)
+    quantidade: float                    # quanto sai do estoque
+    origem_pedido_id: Optional[int] = None
+    origem_mov_id: Optional[int] = None
+    produzir_resto: bool = False         # venda maior que o saldo: a diferença vai para a fábrica?
+
+
+class EstoqueVendaIn(BaseModel):
+    vinculos: List[VinculoIn] = []
+    baixas: List[BaixaItemIn]
+
+
+@router.post("/vendas/{venda}/estoque")
+async def baixar_do_estoque(venda: str, body: EstoqueVendaIn, current_user: dict = Depends(_sac_decidir)):
+    """Venda do SAC que é retirada do estoque do cliente (ou da rede): cria o pedido com o MESMO
+    número da venda, os itens do estoque já como produzidos (o saldo baixa do pedido de origem
+    escolhido) e o resto segue o fluxo normal (revenda separada na embalagem; copo sem saldo
+    vai para a fábrica só se marcado). O pedido segue embalagem → frete → expedição."""
+    from rotas.pedidos import (_auto_vincular_itens, _recalc_status_pedido, _saldo_ids, _dono_do_cliente,
+                               _origens_linha, baixar_estoque_cliente, _checar_minimo, _desc_estoque, _nome_cli, _n_br)
+    quem = current_user.get("nome") or current_user.get("username") or "SAC"
+    conn = get_conn()
+    try:
+        tabelas(conn)
+        r = conn.execute("SELECT * FROM sac_vendas WHERE venda=?", (venda,)).fetchone()
+        if not r:
+            raise HTTPException(404, "Venda não encontrada")
+        if r["pedido_id"]:
+            raise HTTPException(400, "Esta venda já virou pedido no PRATIC.")
+        if r["situacao"] == "C":
+            raise HTTPException(400, "Esta venda está cancelada no SAC.")
+        if not body.baixas:
+            raise HTTPException(400, "Informe o que sai do estoque.")
+        for v in body.vinculos:
+            _gravar_vinculo(conn, v, quem)
+        dados = json.loads(r["dados_json"] or "{}")
+        itens_sac = dados.get("itens") or []
+        cid = _cliente_da_venda(conn, dados)
+        if not cid:
+            raise HTTPException(400, "O cliente desta venda não está cadastrado no PRATIC: não tem estoque guardado.")
+        depara = {d["chave"]: d for d in conn.execute("SELECT * FROM sac_depara")}
+        dono, rede, ids = _dono_do_cliente(conn, cid)
+        # confere tudo antes de criar o pedido
+        usados = {}
+        plano = []
+        for b in body.baixas:
+            if b.quantidade <= 0:
+                continue
+            if b.indice < 0 or b.indice >= len(itens_sac):
+                raise HTTPException(400, "Item da venda inválido.")
+            it = itens_sac[b.indice]
+            d = depara.get(chave_produto(it.get("descricao")))
+            if not d or d["terceirizado"] or not d["produto_id"]:
+                raise HTTPException(400, f"Escolha o produto do estoque para: {it.get('descricao')}")
+            pid_prod = d["produto_id"]
+            desc = _desc_estoque(b.descricao)
+            qtd_item = float(it.get("quantidade") or 0)
+            q = min(float(b.quantidade), qtd_item) if qtd_item > 0 else float(b.quantidade)
+            if b.origem_pedido_id or b.origem_mov_id:
+                ori = [o for o in _origens_linha(conn, ids, pid_prod, desc)
+                       if (b.origem_pedido_id and o["pedido_id"] == b.origem_pedido_id)
+                       or (b.origem_mov_id and o["mov_id"] == b.origem_mov_id)]
+                disp = ori[0]["saldo"] if ori else 0
+            else:
+                disp = _saldo_ids(conn, ids, pid_prod, desc)
+            chave_u = (pid_prod, desc, b.origem_pedido_id, b.origem_mov_id)
+            disp -= usados.get(chave_u, 0)
+            if q > disp + 1e-9:
+                raise HTTPException(400, f"Saldo insuficiente de {desc}: tem {disp:g}, pediu {q:g}.")
+            usados[chave_u] = usados.get(chave_u, 0) + q
+            plano.append((b, it, pid_prod, desc, q, qtd_item))
+        if not plano:
+            raise HTTPException(400, "Informe a quantidade que sai do estoque.")
+        try:
+            res = await _criar_na_fabrica(conn, r, current_user, quem)
+        except ErroFabrica as e:
+            conn.rollback()
+            raise HTTPException(400, str(e))
+        pid = res.get("pedido_id")
+        if res.get("status") == "duplicado" or not pid:
+            conn.rollback()
+            raise HTTPException(400, f"O pedido {venda} já existe no PRATIC.")
+        cur = conn.cursor()
+        ped = cur.execute("SELECT cliente_id, observacoes FROM pedidos WHERE id=?", (pid,)).fetchone()
+        cli_ped = ped["cliente_id"]
+        unidade = _nome_cli(cur.execute("SELECT razao_social, nome_fantasia FROM pedidos_clientes WHERE id=?", (cli_ped,)).fetchone())
+        # itens do pedido na mesma ordem da venda (os 'não é da fábrica' ficam de fora)
+        itens_ped = cur.execute("SELECT id, produto_id, quantidade, qtd_produzida FROM pedidos_itens WHERE pedido_id=? ORDER BY id",
+                                (pid,)).fetchall()
+        mapa, k = {}, 0
+        for i, it in enumerate(itens_sac):
+            d = depara.get(chave_produto(it.get("descricao")))
+            if d and d["terceirizado"]:
+                continue
+            if k < len(itens_ped):
+                mapa[i] = dict(itens_ped[k])
+                k += 1
+        linhas_obs, avisos, faltas = [], [], []
+        for b, it, pid_prod, desc, q, qtd_item in plano:
+            pi = mapa.get(b.indice)
+            if not pi or (pi["produto_id"] or 0) != pid_prod:
+                pi = next((dict(x) for x in itens_ped if (x["produto_id"] or 0) == pid_prod), None)
+            if not pi:
+                conn.rollback()
+                raise HTTPException(400, f"Não achei o item {desc} no pedido criado.")
+            baixar_estoque_cliente(cur, cli_ped, pid_prod, desc, q, pid, pi["id"],
+                                   origem_pedido_id=b.origem_pedido_id, origem_mov_id=b.origem_mov_id, sac_venda=venda,
+                                   usuario=quem, observacao=f"Venda SAC {venda} · {unidade}")
+            ja = float(cur.execute("SELECT COALESCE(qtd_produzida,0) FROM pedidos_itens WHERE id=?", (pi["id"],)).fetchone()[0] or 0)
+            novo_q = ja + q
+            qtd_ped = float(pi["quantidade"] or 0)
+            if novo_q >= qtd_ped - 1e-9 or not b.produzir_resto:
+                st = "produzido"
+            else:
+                st = "em_producao"
+            cur.execute("UPDATE pedidos_itens SET qtd_produzida=?, status=? WHERE id=?", (novo_q, st, pi["id"]))
+            ori_txt = ""
+            if b.origem_pedido_id:
+                n = cur.execute("SELECT numero_pedido FROM pedidos WHERE id=?", (b.origem_pedido_id,)).fetchone()
+                ori_txt = f" (do pedido {n['numero_pedido']})" if n else ""
+            linhas_obs.append(f"• {_n_br(q)} {desc}{ori_txt}")
+            if novo_q < qtd_ped - 1e-9:
+                falta = qtd_ped - novo_q
+                faltas.append(f"{_n_br(falta)} {desc}" + (" → fábrica" if b.produzir_resto else " → NÃO produzir"))
+            a = _checar_minimo(conn, cli_ped, pid_prod, desc, quem)
+            if a:
+                avisos.append(a)
+        obs = (ped["observacoes"] or "").rstrip()
+        bloco = f"Saiu do estoque do cliente{(' · Rede ' + rede) if rede else ''}:\n" + "\n".join(linhas_obs)
+        if faltas:
+            bloco += "\nFaltou no estoque: " + "; ".join(faltas)
+        cur.execute("UPDATE pedidos SET observacoes=?, origem_estoque_cliente=2 WHERE id=?",
+                    ((obs + "\n\n" if obs else "") + bloco, pid))
+        novo = _recalc_status_pedido(cur, pid)
+        cur.execute("""UPDATE sac_vendas SET destino='estoque', pedido_id=?, decidido_por=?, decidido_em=?, atualizado_em=?
+                       WHERE venda=?""", (pid, quem, _agora(), _agora(), venda))
+        cur.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'venda_sac_do_estoque', 'pedidos', ?, ?, '', ?)""",
+                    (quem, pid, f"Venda SAC {venda} baixada do estoque do cliente", novo))
+        conn.commit()
+        try:
+            _auto_vincular_itens(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+    finally:
+        conn.close()
+    return {"pedido_id": pid, "status": novo, "faltas": faltas, "avisos": avisos,
+            "mensagem": f"Pedido {venda} criado com {len(linhas_obs)} item(ns) do estoque do cliente. Segue para a embalagem."}
+
+
 class DestinoIn(BaseModel):
     destino: str
 
@@ -737,8 +956,8 @@ def definir_destino(venda: str, body: DestinoIn, current_user: dict = Depends(_s
         r = conn.execute("SELECT destino, pedido_id FROM sac_vendas WHERE venda=?", (venda,)).fetchone()
         if not r:
             raise HTTPException(404, "Venda não encontrada")
-        if r["destino"] == "fabrica" and r["pedido_id"]:
-            raise HTTPException(400, "Esta venda já virou pedido na fábrica; para tirar, exclua o pedido.")
+        if r["destino"] in ("fabrica", "estoque") and r["pedido_id"]:
+            raise HTTPException(400, "Esta venda já virou pedido no PRATIC; para tirar, exclua o pedido.")
         conn.execute("UPDATE sac_vendas SET destino=?, decidido_por=?, decidido_em=?, atualizado_em=? WHERE venda=?",
                      (body.destino, current_user.get("nome"), _agora(), _agora(), venda))
         conn.commit()
