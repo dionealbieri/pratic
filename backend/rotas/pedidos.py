@@ -1365,6 +1365,14 @@ def _sincronizar_progresso_itens(cur, pedido_id):
     if not ped or (ped["status"] or "aberto") not in ("aberto", "em_producao", "produzido"):
         return []
     feito = _produzido_por_produto(cur, ped["numero_pedido"])
+    # o que saiu do estoque do cliente para este pedido (venda SAC / entrega) conta como já produzido
+    try:
+        for r in cur.execute("""SELECT produto_id, -SUM(quantidade) AS q FROM estoque_cliente_mov
+                                WHERE pedido_id = ? AND quantidade < 0 AND produto_id IS NOT NULL
+                                GROUP BY produto_id""", (pedido_id,)).fetchall():
+            feito[r["produto_id"]] = feito.get(r["produto_id"], 0) + float(r["q"] or 0)
+    except Exception:
+        pass
     itens = cur.execute("""
         SELECT i.id, i.produto_id, i.descricao, i.quantidade, i.qtd_produzida, i.status
         FROM pedidos_itens i
@@ -1987,15 +1995,61 @@ class ParaEstoqueIn(BaseModel):
 
 
 def _pode_mexer_estoque_cliente(current_user: dict) -> bool:
+    """Saldo inicial, baixa/entrada manual, excluir, trocar vendedor: só o gestor."""
+    return current_user.get("role") == "gestor"
+
+
+def _escopo_estoque_cliente(current_user: dict) -> str:
+    """Quem vê o Estoque do Cliente: o gestor (tudo) e quem vende (só os clientes dele).
+    O Estoque/Expedição não vê a tela: confirma a baixa da venda SAC na caixa Pedidos SAC."""
     if current_user.get("role") == "gestor":
-        return True
-    if current_user.get("role") == "comercial":
-        return False
-    return verificar_permissao("estoque", "movimentar", current_user)
+        return "todos"
+    if eh_vendedor(current_user):
+        return "meus"
+    raise HTTPException(403, "O estoque do cliente é visto só pelo gestor e pelos vendedores.")
+
+
+# ── Rede: o estoque de um cliente que faz parte de uma rede é da REDE (qualquer unidade retira) ──
+def _rede_do_cliente(conn, cliente_id) -> Optional[str]:
+    try:
+        r = conn.execute("SELECT rede FROM pedidos_clientes WHERE id=?", (cliente_id,)).fetchone()
+    except Exception:
+        return None
+    v = " ".join(str((r["rede"] if r else "") or "").split())
+    return v or None
+
+
+def _dono_do_cliente(conn, cliente_id):
+    """(dono, rede, ids): 'R:<REDE>' com todas as unidades da rede, ou 'C:<id>' só com o cliente."""
+    rede = _rede_do_cliente(conn, cliente_id)
+    if rede:
+        ids = [r[0] for r in conn.execute("SELECT id FROM pedidos_clientes WHERE rede = ? COLLATE NOCASE", (rede,))]
+        if cliente_id not in ids:
+            ids.append(cliente_id)
+        return f"R:{rede.upper()}", rede, ids
+    return f"C:{cliente_id}", None, [cliente_id]
+
+
+def _expandir_rede(conn, ids) -> set:
+    """Clientes + as outras unidades das redes deles (o vendedor de uma unidade vê o estoque da rede)."""
+    ids = set(ids or [])
+    if not ids:
+        return ids
+    try:
+        marc = ",".join("?" * len(ids))
+        redes = {r[0] for r in conn.execute(
+            f"SELECT DISTINCT UPPER(TRIM(rede)) FROM pedidos_clientes WHERE id IN ({marc}) AND COALESCE(TRIM(rede),'') <> ''",
+            list(ids))}
+        for rd in redes:
+            ids |= {r[0] for r in conn.execute("SELECT id FROM pedidos_clientes WHERE UPPER(TRIM(rede)) = ?", (rd,))}
+    except Exception:
+        pass
+    return ids
 
 
 def _clientes_do_vendedor(conn, uid: int) -> set:
-    """Clientes que o vendedor vê: os dos pedidos dele + os que o gestor ligou a ele no estoque do cliente."""
+    """Clientes que o vendedor vê: os dos pedidos dele + os que o gestor ligou a ele no estoque do cliente
+    + as outras unidades das redes desses clientes."""
     ids = {r[0] for r in conn.execute(
         "SELECT DISTINCT cliente_id FROM pedidos WHERE vendedor_usuario_id = ?", (uid,)).fetchall()}
     try:
@@ -2009,7 +2063,15 @@ def _clientes_do_vendedor(conn, uid: int) -> set:
             (uid,)).fetchall()}
     except Exception:
         pass
-    return ids
+    return _expandir_rede(conn, ids)
+
+
+def _pode_ver_dono(conn, current_user: dict, cliente_id: int) -> bool:
+    if current_user.get("role") == "gestor":
+        return True
+    if not eh_vendedor(current_user):
+        return False
+    return cliente_id in _clientes_do_vendedor(conn, current_user["id"])
 
 
 def _definir_vendedor_cliente(conn, cliente_id: int, vendedor_id: Optional[int], quem: str):
@@ -2020,17 +2082,115 @@ def _definir_vendedor_cliente(conn, cliente_id: int, vendedor_id: Optional[int],
                  (cliente_id, vendedor_id, quem))
 
 
+def _n_br(v) -> str:
+    """1234.0 -> '1.234' (inteiro, milhar com ponto)."""
+    try:
+        return f"{float(v or 0):,.0f}".replace(",", ".")
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _nome_cli(r) -> str:
+    return (str(r["nome_fantasia"] or "").strip() or r["razao_social"] or "") if r else ""
+
+
+def _origens_linha(conn, ids, produto_id, descricao) -> list:
+    """Saldo por PEDIDO DE ORIGEM de uma linha do estoque (cliente ou rede + produto + descrição).
+    Entradas: pedido de estoque produzido (uma origem por pedido) ou entrada manual (uma origem por lançamento).
+    Saídas: a baixa que diz de qual pedido saiu desconta dele; as outras (entregas antigas, baixas
+    manuais, exclusões) descontam na ordem de chegada (a mais antiga primeiro)."""
+    ids = list(ids)
+    if not ids:
+        return []
+    marc = ",".join("?" * len(ids))
+    movs = conn.execute(f"""
+        SELECT m.id, m.cliente_id, m.tipo, m.quantidade, m.pedido_id, m.origem_pedido_id, m.origem_mov_id,
+               m.created_at, m.observacao, p.numero_pedido, c.razao_social, c.nome_fantasia
+        FROM estoque_cliente_mov m
+        LEFT JOIN pedidos p ON p.id = m.pedido_id
+        JOIN pedidos_clientes c ON c.id = m.cliente_id
+        WHERE m.cliente_id IN ({marc}) AND m.descricao = ? AND COALESCE(m.produto_id,0) = COALESCE(?,0)
+        ORDER BY m.created_at, m.id""", ids + [descricao, produto_id]).fetchall()
+    origens, por_pedido, por_mov = [], {}, {}
+    for m in movs:
+        q = float(m["quantidade"] or 0)
+        if q <= 0:
+            continue
+        if m["tipo"] == "entrada" and m["pedido_id"]:
+            o = por_pedido.get(m["pedido_id"])
+            if not o:
+                o = {"chave": f"P{m['pedido_id']}", "pedido_id": m["pedido_id"], "mov_id": None,
+                     "numero_pedido": m["numero_pedido"], "cliente_id": m["cliente_id"], "unidade": _nome_cli(m),
+                     "data": m["created_at"], "entrou": 0.0, "saiu": 0.0, "tipo": "pedido"}
+                por_pedido[m["pedido_id"]] = o
+                origens.append(o)
+            o["entrou"] += q
+        else:
+            o = {"chave": f"M{m['id']}", "pedido_id": None, "mov_id": m["id"], "numero_pedido": None,
+                 "cliente_id": m["cliente_id"], "unidade": _nome_cli(m), "data": m["created_at"],
+                 "entrou": q, "saiu": 0.0, "tipo": "manual", "observacao": m["observacao"]}
+            por_mov[m["id"]] = o
+            origens.append(o)
+    soltas = 0.0
+    for m in movs:
+        q = float(m["quantidade"] or 0)
+        if q >= 0:
+            continue
+        o = por_pedido.get(m["origem_pedido_id"]) if m["origem_pedido_id"] else (
+            por_mov.get(m["origem_mov_id"]) if m["origem_mov_id"] else None)
+        if o:
+            o["saiu"] += -q
+        else:
+            soltas += -q
+    for o in origens:
+        if soltas <= 1e-9:
+            break
+        t = min(max(o["entrou"] - o["saiu"], 0.0), soltas)
+        o["saiu"] += t
+        soltas -= t
+    for o in origens:
+        o["saldo"] = round(o["entrou"] - o["saiu"], 2)
+        o["entrou"] = round(o["entrou"], 2)
+        o["saiu"] = round(o["saiu"], 2)
+    return origens
+
+
+def _saldo_ids(conn, ids, produto_id, descricao) -> float:
+    ids = list(ids)
+    if not ids:
+        return 0.0
+    marc = ",".join("?" * len(ids))
+    return float(conn.execute(f"""SELECT COALESCE(SUM(quantidade),0) FROM estoque_cliente_mov
+                                  WHERE cliente_id IN ({marc}) AND descricao=? AND COALESCE(produto_id,0)=COALESCE(?,0)""",
+                              ids + [descricao, produto_id]).fetchone()[0] or 0)
+
+
+def _saldo_linha(conn, cliente_id, produto_id, descricao) -> float:
+    """Saldo da linha no estoque do DONO do cliente (a rede inteira, se o cliente for de rede)."""
+    return _saldo_ids(conn, _dono_do_cliente(conn, cliente_id)[2], produto_id, descricao)
+
+
+def _minimos(conn) -> dict:
+    try:
+        return {(r["dono"], r["produto_id"] or 0, r["descricao"]): dict(r)
+                for r in conn.execute("SELECT * FROM estoque_cliente_minimo")}
+    except Exception:
+        return {}
+
+
 def _saldos_estoque_cliente(conn, cliente_ids=None) -> list:
-    """Saldo por cliente + produto + descrição, com consumo dos últimos 6 meses e cobertura."""
+    """Saldo por DONO (rede ou cliente) + produto + descrição, com consumo dos últimos 6 meses,
+    cobertura, estoque mínimo e saldo por pedido de origem."""
     filtro, params = "", []
     if cliente_ids is not None:
+        cliente_ids = _expandir_rede(conn, cliente_ids)
         if not cliente_ids:
             return []
         filtro = f"WHERE m.cliente_id IN ({','.join('?' * len(cliente_ids))})"
         params = list(cliente_ids)
     rows = conn.execute(f"""
-        SELECT m.cliente_id, c.razao_social AS cliente_nome, c.nome_fantasia, m.produto_id, m.descricao,
-               ep.nome AS produto_nome, ep.unidade,
+        SELECT m.cliente_id, c.razao_social AS cliente_nome, c.nome_fantasia, TRIM(COALESCE(c.rede,'')) AS rede,
+               m.produto_id, m.descricao, ep.nome AS produto_nome, ep.unidade,
                SUM(m.quantidade) AS saldo,
                SUM(CASE WHEN m.quantidade > 0 THEN m.quantidade ELSE 0 END) AS total_entradas,
                SUM(CASE WHEN m.tipo = 'entrega' AND m.created_at >= datetime('now','localtime','-6 months')
@@ -2047,31 +2207,192 @@ def _saldos_estoque_cliente(conn, cliente_ids=None) -> list:
         GROUP BY m.cliente_id, COALESCE(m.produto_id, 0), m.descricao
         ORDER BY c.razao_social, m.descricao
     """, params).fetchall()
+    # junta as unidades da mesma rede numa linha só
+    grupos = {}
+    for r in rows:
+        d = dict(r)
+        rede = " ".join((d.get("rede") or "").split())
+        dono = f"R:{rede.upper()}" if rede else f"C:{d['cliente_id']}"
+        k = (dono, d["produto_id"] or 0, d["descricao"])
+        g = grupos.get(k)
+        if not g:
+            g = dict(d)
+            g.update({"dono": dono, "rede": rede or None, "_ids": {d["cliente_id"]}, "_ref": (d["ultima_entrada"] or "")})
+            grupos[k] = g
+            continue
+        g["_ids"].add(d["cliente_id"])
+        for f in ("saldo", "total_entradas", "saidas_6m"):
+            g[f] = (g[f] or 0) + (d[f] or 0)
+        for f in ("ultima_entrega", "ultima_entrada", "ultimo_mov"):
+            if (d[f] or "") > (g[f] or ""):
+                g[f] = d[f]
+        if d["primeira_saida_6m"] and (not g["primeira_saida_6m"] or d["primeira_saida_6m"] < g["primeira_saida_6m"]):
+            g["primeira_saida_6m"] = d["primeira_saida_6m"]
+        if (d["ultima_entrada"] or "") > g["_ref"]:     # cliente de referência: o da última entrada
+            g["_ref"] = d["ultima_entrada"] or ""
+            g["cliente_id"] = d["cliente_id"]
+    minimos = _minimos(conn)
     hoje = datetime.datetime.now()
+    out = []
+    for g in grupos.values():
+        ids = g.pop("_ids")
+        g.pop("_ref", None)
+        if g["rede"]:
+            g["unidades_ids"] = sorted(ids)
+            g["cliente_nome"] = f"Rede {g['rede']}"
+            g["nome_fantasia"] = None
+        g["saldo"] = round(g["saldo"] or 0, 2)
+        dias_hist = 180
+        if g["primeira_saida_6m"]:
+            ini = _parse_dt(g["primeira_saida_6m"])
+            if ini:
+                dias_hist = max(30, min(180, (hoje - ini).days or 1))
+        media_dia = (g["saidas_6m"] or 0) / dias_hist if (g["saidas_6m"] or 0) > 0 else 0
+        g["consumo_mensal"] = round(media_dia * 30, 1)
+        g["cobertura_dias"] = int(g["saldo"] / media_dia) if media_dia > 0 and g["saldo"] > 0 else None
+        ref = _parse_dt(g["ultima_entrega"] or g["ultima_entrada"])
+        g["dias_parado"] = (hoje - ref).days if ref else None
+        mn = minimos.get((g["dono"], g["produto_id"] or 0, g["descricao"]))
+        g["minimo"] = (mn or {}).get("minimo") or 0
+        g["reposicao_qtd"] = (mn or {}).get("reposicao") or 0
+        g["abaixo_minimo"] = bool(g["minimo"]) and g["saldo"] <= g["minimo"]
+        if g["saldo"] <= 0:
+            g["situacao"] = "zerado"
+        elif g["abaixo_minimo"]:
+            g["situacao"] = "minimo"
+        elif g["cobertura_dias"] is not None and g["cobertura_dias"] <= 30:
+            g["situacao"] = "acabando"
+        elif g["dias_parado"] is not None and g["dias_parado"] >= 60:
+            g["situacao"] = "parado"
+        else:
+            g["situacao"] = "ok"
+        g["origens"] = [o for o in _origens_linha(conn, ids, g["produto_id"], g["descricao"]) if o["saldo"] > 0] \
+            if g["saldo"] > 0 else []
+        out.append(g)
+    out.sort(key=lambda x: ((x["cliente_nome"] or "").upper(), x["descricao"]))
+    return out
+
+
+def _reposicoes_pendentes(conn, donos=None) -> list:
+    try:
+        rows = conn.execute("""
+            SELECT r.*, c.razao_social AS cliente_nome, c.nome_fantasia, p.numero_pedido AS origem_numero
+            FROM estoque_cliente_reposicao r
+            JOIN pedidos_clientes c ON c.id = r.cliente_id
+            LEFT JOIN pedidos p ON p.id = r.origem_pedido_id
+            WHERE r.status = 'pendente' ORDER BY r.id""").fetchall()
+    except Exception:
+        return []
     out = []
     for r in rows:
         d = dict(r)
-        d["saldo"] = round(d["saldo"] or 0, 2)
-        dias_hist = 180
-        if d["primeira_saida_6m"]:
-            ini = _parse_dt(d["primeira_saida_6m"])
-            if ini:
-                dias_hist = max(30, min(180, (hoje - ini).days or 1))
-        media_dia = (d["saidas_6m"] or 0) / dias_hist if (d["saidas_6m"] or 0) > 0 else 0
-        d["consumo_mensal"] = round(media_dia * 30, 1)
-        d["cobertura_dias"] = int(d["saldo"] / media_dia) if media_dia > 0 and d["saldo"] > 0 else None
-        ref = _parse_dt(d["ultima_entrega"] or d["ultima_entrada"])
-        d["dias_parado"] = (hoje - ref).days if ref else None
-        if d["saldo"] <= 0:
-            d["situacao"] = "zerado"
-        elif d["cobertura_dias"] is not None and d["cobertura_dias"] <= 30:
-            d["situacao"] = "acabando"
-        elif d["dias_parado"] is not None and d["dias_parado"] >= 60:
-            d["situacao"] = "parado"
-        else:
-            d["situacao"] = "ok"
+        if donos is not None and d["dono"] not in donos:
+            continue
+        d["rede"] = (_rede_do_cliente(conn, d["cliente_id"]) or d["dono"][2:]) if d["dono"].startswith("R:") else None
         out.append(d)
     return out
+
+
+def _checar_minimo(conn, cliente_id, produto_id, descricao, quem: str = "Sistema") -> Optional[str]:
+    """Depois de uma saída: se o saldo do dono chegou no mínimo, cria a REPOSIÇÃO PENDENTE
+    (o pedido só nasce quando o vendedor ou o gestor aprovar). Não duplica: nada se já houver
+    reposição pendente ou pedido de estoque deste produto em produção. Não faz commit."""
+    dono, rede, ids = _dono_do_cliente(conn, cliente_id)
+    mn = conn.execute("""SELECT minimo, reposicao FROM estoque_cliente_minimo
+                         WHERE dono=? AND COALESCE(produto_id,0)=COALESCE(?,0) AND descricao=?""",
+                      (dono, produto_id, descricao)).fetchone()
+    if not mn or (mn["minimo"] or 0) <= 0 or (mn["reposicao"] or 0) <= 0:
+        return None
+    saldo = _saldo_ids(conn, ids, produto_id, descricao)
+    if saldo > (mn["minimo"] or 0) + 1e-9:
+        return None
+    if conn.execute("""SELECT 1 FROM estoque_cliente_reposicao WHERE dono=? AND COALESCE(produto_id,0)=COALESCE(?,0)
+                       AND descricao=? AND status='pendente'""", (dono, produto_id, descricao)).fetchone():
+        return None
+    marc = ",".join("?" * len(ids))
+    if conn.execute(f"""SELECT 1 FROM pedidos p JOIN pedidos_itens i ON i.pedido_id = p.id
+                        WHERE p.cliente_id IN ({marc}) AND COALESCE(p.para_estoque_cliente,0) = 1
+                          AND p.status IN ('aberto','em_producao') AND COALESCE(i.produto_id,0) = COALESCE(?,0)
+                        LIMIT 1""", ids + [produto_id]).fetchone():
+        return None
+    mod = conn.execute(f"""SELECT m.pedido_id, m.cliente_id FROM estoque_cliente_mov m
+                           WHERE m.cliente_id IN ({marc}) AND m.tipo = 'entrada' AND m.pedido_id IS NOT NULL
+                             AND m.descricao = ? AND COALESCE(m.produto_id,0) = COALESCE(?,0)
+                           ORDER BY m.id DESC LIMIT 1""", ids + [descricao, produto_id]).fetchone()
+    cli_rep = mod["cliente_id"] if mod else cliente_id
+    conn.execute("""INSERT INTO estoque_cliente_reposicao (dono, cliente_id, produto_id, descricao, saldo, minimo, quantidade,
+                    origem_pedido_id, criado_por) VALUES (?,?,?,?,?,?,?,?,?)""",
+                 (dono, cli_rep, produto_id, descricao, saldo, mn["minimo"], mn["reposicao"],
+                  mod["pedido_id"] if mod else None, quem))
+    quem_txt = f"Rede {rede}" if rede else (_nome_cli(conn.execute(
+        "SELECT razao_social, nome_fantasia FROM pedidos_clientes WHERE id=?", (cliente_id,)).fetchone()))
+    return (f"Estoque mínimo atingido ({quem_txt} · {descricao}: saldo {_n_br(saldo)}, mínimo {_n_br(mn['minimo'])}). "
+            f"Reposição de {_n_br(mn['reposicao'])} aguardando aprovação do vendedor ou do gestor.")
+
+
+def _estoque_ja_usado(conn, pedido_id) -> Optional[str]:
+    """Pedido de estoque com saída ligada a ele (venda SAC) ou cujo saldo, tirada a entrada dele,
+    ficaria negativo no dono (cliente ou rede): devolve a descrição do item; senão None."""
+    r = conn.execute("SELECT descricao FROM estoque_cliente_mov WHERE origem_pedido_id=? LIMIT 1", (pedido_id,)).fetchone()
+    if r:
+        return r["descricao"]
+    ped = conn.execute("SELECT cliente_id FROM pedidos WHERE id=?", (pedido_id,)).fetchone()
+    if not ped:
+        return None
+    ids = _dono_do_cliente(conn, ped["cliente_id"])[2]
+    marc = ",".join("?" * len(ids))
+    neg = conn.execute(f"""
+        SELECT m.descricao FROM estoque_cliente_mov m
+        WHERE m.cliente_id IN ({marc})
+        GROUP BY COALESCE(m.produto_id,0), m.descricao
+        HAVING SUM(CASE WHEN m.pedido_id = ? AND m.tipo = 'entrada' THEN 0 ELSE m.quantidade END) < 0
+    """, ids + [pedido_id]).fetchone()
+    return neg["descricao"] if neg else None
+
+
+def baixar_estoque_cliente(cur, cliente_id, produto_id, descricao, quantidade, pedido_id, pedido_item_id,
+                           origem_pedido_id=None, origem_mov_id=None, sac_venda=None, usuario="", observacao=""):
+    """Saída do estoque do cliente/rede (venda SAC ou entrega). Não faz commit."""
+    cur.execute("""INSERT INTO estoque_cliente_mov (cliente_id, produto_id, descricao, tipo, quantidade, pedido_id,
+                   pedido_item_id, usuario, observacao, origem_pedido_id, origem_mov_id, sac_venda)
+                   VALUES (?, ?, ?, 'entrega', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cliente_id, produto_id, descricao, -abs(quantidade), pedido_id, pedido_item_id, usuario, observacao,
+                 origem_pedido_id, origem_mov_id, sac_venda))
+
+
+def cliente_por_documento(conn, doc, razao_social=None) -> Optional[int]:
+    """Mesmo critério da importação do pedido (CNPJ/CPF; cadastro antigo sem o zero da frente; razão social)."""
+    d = "".join(ch for ch in str(doc or "") if ch.isdigit())
+    if d:
+        variantes = {d, d.lstrip("0")}
+        if len(d) in (13, 10):
+            variantes.add("0" + d)
+        marc = ",".join("?" * len(variantes))
+        r = conn.execute(f"SELECT id FROM pedidos_clientes WHERE cnpj IN ({marc}) AND ativo=1 ORDER BY id LIMIT 1",
+                         list(variantes)).fetchone()
+        if r:
+            return r["id"]
+    if razao_social:
+        r = conn.execute("SELECT id FROM pedidos_clientes WHERE UPPER(razao_social)=UPPER(?) AND ativo=1",
+                         (razao_social,)).fetchone()
+        if r:
+            return r["id"]
+    return None
+
+
+def estoque_do_produto(conn, cliente_id, produto_id) -> dict:
+    """Para a caixa do SAC: o que o cliente (ou a rede dele) tem guardado deste produto,
+    por linha (descrição) e por pedido de origem."""
+    dono, rede, ids = _dono_do_cliente(conn, cliente_id)
+    marc = ",".join("?" * len(ids))
+    linhas = []
+    for r in conn.execute(f"""SELECT descricao, SUM(quantidade) AS saldo FROM estoque_cliente_mov
+                              WHERE cliente_id IN ({marc}) AND COALESCE(produto_id,0) = COALESCE(?,0)
+                              GROUP BY descricao HAVING SUM(quantidade) > 0 ORDER BY descricao""",
+                          ids + [produto_id]).fetchall():
+        origens = [o for o in _origens_linha(conn, ids, produto_id, r["descricao"]) if o["saldo"] > 0]
+        linhas.append({"descricao": r["descricao"], "saldo": round(r["saldo"] or 0, 2), "origens": origens})
+    return {"dono": dono, "rede": rede, "saldo": round(sum(l["saldo"] for l in linhas), 2), "linhas": linhas}
 
 
 @router.get("/estoque-cliente")
@@ -2079,23 +2400,27 @@ def listar_estoque_cliente(cliente_id: Optional[int] = None, com_zerados: bool =
                            current_user: dict = Depends(get_current_user)):
     conn = get_conn()
     try:
+        escopo = _escopo_estoque_cliente(current_user)
         ids = None
-        if current_user.get("role") == "comercial":
+        if escopo == "meus":
             ids = _clientes_do_vendedor(conn, current_user["id"])
         if cliente_id:
-            ids = {cliente_id} if ids is None or cliente_id in ids else set()
+            alvo = set(_dono_do_cliente(conn, cliente_id)[2])
+            ids = alvo if ids is None or cliente_id in ids else set()
         linhas = _saldos_estoque_cliente(conn, ids)
         if not com_zerados:
-            linhas = [l for l in linhas if l["saldo"] > 0]
+            linhas = [l for l in linhas if l["saldo"] > 0 or l.get("minimo")]
         # Pedidos em produção para o estoque (o que ainda vai entrar)
         filtro, params = "", []
         if ids is not None:
+            ids = _expandir_rede(conn, ids)
             if not ids:
-                return {"linhas": [], "a_caminho": [], "pode_mexer": False}
+                return {"linhas": [], "a_caminho": [], "reposicoes": [], "pode_mexer": False}
             filtro = f"AND p.cliente_id IN ({','.join('?' * len(ids))})"
             params = list(ids)
         a_caminho = [dict(r) for r in conn.execute(f"""
-            SELECT p.id, p.numero_pedido, p.status, p.cliente_id, c.razao_social AS cliente_nome
+            SELECT p.id, p.numero_pedido, p.status, p.cliente_id, c.razao_social AS cliente_nome,
+                   TRIM(COALESCE(c.rede,'')) AS rede
             FROM pedidos p JOIN pedidos_clientes c ON c.id = p.cliente_id
             WHERE COALESCE(p.para_estoque_cliente,0) = 1 AND p.status IN ('aberto','em_producao') {filtro}
             ORDER BY p.id
@@ -2125,10 +2450,24 @@ def listar_estoque_cliente(cliente_id: Optional[int] = None, com_zerados: bool =
         vendedores = {}
         for cid, uid in vend_cli.items():
             vendedores[str(cid)] = {"id": uid, "nome": nomes_v.get(uid) or "—"}
+        # unidades das redes (para escolher quem retira na entrega manual)
+        unidades = {}
+        for l in linhas:
+            if l.get("rede") and l["dono"] not in unidades:
+                unidades[l["dono"]] = [{"id": r["id"], "nome": _nome_cli(r), "razao_social": r["razao_social"]}
+                                       for r in conn.execute("""SELECT id, razao_social, nome_fantasia FROM pedidos_clientes
+                                                                WHERE rede = ? COLLATE NOCASE AND ativo = 1
+                                                                ORDER BY razao_social""", (l["rede"],))]
+        donos = None
+        if escopo == "meus":
+            donos = {l["dono"] for l in linhas} | {_dono_do_cliente(conn, c)[0] for c in (ids or set())}
         return {"linhas": linhas, "a_caminho": a_caminho, "pode_mexer": _pode_mexer_estoque_cliente(current_user),
                 "pode_excluir": current_user.get("role") == "gestor",
+                "pode_minimo": True, "pode_aprovar": True,
+                "reposicoes": _reposicoes_pendentes(conn, donos),
+                "unidades_rede": unidades,
                 "vendedor_por_cliente": vendedores,
-                "filtro_vendedor": current_user.get("role") != "comercial"}
+                "filtro_vendedor": escopo == "todos"}
     finally:
         conn.close()
 
@@ -2138,37 +2477,36 @@ def historico_estoque_cliente(cliente_id: int, descricao: str, produto_id: Optio
                               current_user: dict = Depends(get_current_user)):
     conn = get_conn()
     try:
-        if current_user.get("role") == "comercial" and cliente_id not in _clientes_do_vendedor(conn, current_user["id"]):
+        _escopo_estoque_cliente(current_user)
+        if not _pode_ver_dono(conn, current_user, cliente_id):
             raise HTTPException(403, "Cliente não é seu.")
-        rows = conn.execute("""
-            SELECT m.*, p.numero_pedido, p.status AS pedido_status
-            FROM estoque_cliente_mov m LEFT JOIN pedidos p ON p.id = m.pedido_id
-            WHERE m.cliente_id = ? AND m.descricao = ? AND COALESCE(m.produto_id,0) = COALESCE(?,0)
-            ORDER BY m.id DESC LIMIT 200
-        """, (cliente_id, descricao, produto_id)).fetchall()
+        ids = _dono_do_cliente(conn, cliente_id)[2]
+        marc = ",".join("?" * len(ids))
+        rows = conn.execute(f"""
+            SELECT m.*, p.numero_pedido, p.status AS pedido_status, po.numero_pedido AS origem_numero,
+                   COALESCE(NULLIF(TRIM(c.nome_fantasia),''), c.razao_social) AS unidade
+            FROM estoque_cliente_mov m
+            LEFT JOIN pedidos p ON p.id = m.pedido_id
+            LEFT JOIN pedidos po ON po.id = m.origem_pedido_id
+            JOIN pedidos_clientes c ON c.id = m.cliente_id
+            WHERE m.cliente_id IN ({marc}) AND m.descricao = ? AND COALESCE(m.produto_id,0) = COALESCE(?,0)
+            ORDER BY m.id DESC LIMIT 300
+        """, ids + [descricao, produto_id]).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
 
 
-def _saldo_linha(conn, cliente_id, produto_id, descricao) -> float:
-    return conn.execute("""SELECT COALESCE(SUM(quantidade),0) FROM estoque_cliente_mov
-                           WHERE cliente_id=? AND descricao=? AND COALESCE(produto_id,0)=COALESCE(?,0)""",
-                        (cliente_id, descricao, produto_id)).fetchone()[0]
-
-
 @router.post("/estoque-cliente/entrega")
 def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = Depends(get_current_user)):
-    """Tira do estoque do cliente e cria um pedido de entrega já pronto (status Produzido):
-    segue o fluxo normal — embalagem → vendedor define frete/retirada → Expedição emite NF."""
+    """Tira do estoque do cliente (ou da rede) e cria um pedido de entrega já pronto (status Produzido):
+    segue o fluxo normal — embalagem → vendedor define frete/retirada → Expedição emite NF.
+    body.cliente_id é QUEM RECEBE (numa rede, a unidade que retira)."""
     conn = get_conn()
     try:
-        role = current_user.get("role")
-        if role == "comercial":
-            if body.cliente_id not in _clientes_do_vendedor(conn, current_user["id"]):
-                raise HTTPException(403, "Cliente não é seu.")
-        elif not _pode_mexer_estoque_cliente(current_user):
-            raise HTTPException(403, "Você não tem permissão para movimentar o estoque do cliente.")
+        _escopo_estoque_cliente(current_user)
+        if not _pode_ver_dono(conn, current_user, body.cliente_id):
+            raise HTTPException(403, "Cliente não é seu.")
         itens = [i for i in body.itens if (i.quantidade or 0) > 0]
         if not itens:
             raise HTTPException(400, "Informe a quantidade de pelo menos um item.")
@@ -2180,7 +2518,7 @@ def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = D
             if it.quantidade > saldo + 1e-9:
                 raise HTTPException(400, f"Saldo insuficiente de {it.descricao}: tem {saldo:g}, pediu {it.quantidade:g}.")
         # Vendedor responsável: quem pediu (se vendedor) ou o do último pedido de estoque do cliente
-        if role == "comercial":
+        if current_user.get("role") == "comercial":
             vend_id, vend_nome = current_user["id"], _nome_usuario(current_user)
         else:
             ult = conn.execute("""SELECT p.vendedor_usuario_id, p.vendedor FROM pedidos p
@@ -2202,6 +2540,7 @@ def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = D
                     (numero, body.cliente_id, vend_nome, vend_id,
                      ("Entrega do estoque do cliente. " + (body.observacao or "")).strip()))
         pid = cur.lastrowid
+        avisos = []
         for it in itens:
             vu = conn.execute("""SELECT valor_unitario FROM estoque_cliente_mov
                                  WHERE cliente_id=? AND descricao=? AND COALESCE(produto_id,0)=COALESCE(?,0)
@@ -2211,11 +2550,11 @@ def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = D
                            qtd_produzida, valor_unitario) VALUES (?, ?, ?, ?, 'un', 'produzido', ?, ?)""",
                         (pid, it.produto_id, it.descricao, it.quantidade, it.quantidade, (vu[0] if vu else 0) or 0))
             item_id = cur.lastrowid
-            cur.execute("""INSERT INTO estoque_cliente_mov (cliente_id, produto_id, descricao, tipo, quantidade,
-                           pedido_id, pedido_item_id, usuario, observacao)
-                           VALUES (?, ?, ?, 'entrega', ?, ?, ?, ?, ?)""",
-                        (body.cliente_id, it.produto_id, it.descricao, -it.quantidade, pid, item_id, usuario,
-                         f"Entrega {numero}"))
+            baixar_estoque_cliente(cur, body.cliente_id, it.produto_id, it.descricao, it.quantidade, pid, item_id,
+                                   usuario=usuario, observacao=f"Entrega {numero}")
+            a = _checar_minimo(conn, body.cliente_id, it.produto_id, it.descricao, usuario)
+            if a:
+                avisos.append(a)
         _marcar_usuario_hist(conn, pid, current_user)
         _checar_bloqueio_revenda(cur, pid, "produzido")
         conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
@@ -2223,7 +2562,7 @@ def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = D
                      (usuario, pid, f"Entrega {numero} do estoque de {cli['razao_social']}"))
         conn.commit()
         return {"mensagem": f"Entrega {numero} criada. Ela segue para embalagem e frete.", "pedido_id": pid,
-                "numero_pedido": numero}
+                "numero_pedido": numero, "avisos": avisos}
     finally:
         conn.close()
 
@@ -2232,7 +2571,7 @@ def criar_entrega_estoque_cliente(body: EntregaEstoqueIn, current_user: dict = D
 def ajustar_estoque_cliente(body: AjusteEstoqueClienteIn, current_user: dict = Depends(get_current_user)):
     """Baixa ou entrada manual (saldo inicial, perda, entrega feita por fora...)."""
     if not _pode_mexer_estoque_cliente(current_user):
-        raise HTTPException(403, "Só o Gestor ou o Estoque podem ajustar o estoque do cliente.")
+        raise HTTPException(403, "Só o Gestor pode ajustar o estoque do cliente.")
     if not body.quantidade:
         raise HTTPException(400, "Informe a quantidade.")
     if not (body.observacao or "").strip():
@@ -2251,8 +2590,151 @@ def ajustar_estoque_cliente(body: AjusteEstoqueClienteIn, current_user: dict = D
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                      (body.cliente_id, body.produto_id, desc, "baixa" if body.quantidade < 0 else "ajuste",
                       body.quantidade, _nome_usuario(current_user), body.observacao.strip(), body.vendedor_usuario_id))
+        aviso = _checar_minimo(conn, body.cliente_id, body.produto_id, desc, _nome_usuario(current_user)) \
+            if body.quantidade < 0 else None
         conn.commit()
-        return {"mensagem": "Estoque do cliente atualizado"}
+        return {"mensagem": "Estoque do cliente atualizado", "avisos": [aviso] if aviso else []}
+    finally:
+        conn.close()
+
+
+# ── Estoque mínimo e reposição ─────────────────────────────────────────────
+class MinimoEstoqueIn(BaseModel):
+    cliente_id: int                 # qualquer cliente do dono (numa rede, qualquer unidade)
+    produto_id: Optional[int] = None
+    descricao: str
+    minimo: float = 0
+    reposicao: float = 0
+
+
+@router.post("/estoque-cliente/minimo")
+def definir_minimo_estoque_cliente(body: MinimoEstoqueIn, current_user: dict = Depends(get_current_user)):
+    """Vendedor ou gestor: estoque mínimo e quantidade de reposição de um item (por rede, ou por
+    cliente sem rede). Mínimo 0 = sem controle. Se o saldo já estiver no mínimo, a reposição já fica pendente."""
+    conn = get_conn()
+    try:
+        _escopo_estoque_cliente(current_user)
+        if not _pode_ver_dono(conn, current_user, body.cliente_id):
+            raise HTTPException(403, "Cliente não é seu.")
+        if body.minimo < 0 or body.reposicao < 0:
+            raise HTTPException(400, "Informe valores positivos.")
+        if body.minimo > 0 and body.reposicao <= 0:
+            raise HTTPException(400, "Informe a quantidade do pedido de reposição.")
+        dono, rede, _ids = _dono_do_cliente(conn, body.cliente_id)
+        desc = _desc_estoque(body.descricao)
+        quem = _nome_usuario(current_user)
+        if body.minimo <= 0:
+            conn.execute("DELETE FROM estoque_cliente_minimo WHERE dono=? AND COALESCE(produto_id,0)=COALESCE(?,0) AND descricao=?",
+                         (dono, body.produto_id, desc))
+            aviso = None
+        else:
+            conn.execute("""INSERT INTO estoque_cliente_minimo (dono, produto_id, descricao, minimo, reposicao, atualizado_por, atualizado_em)
+                            VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+                            ON CONFLICT(dono, produto_id, descricao) DO UPDATE SET minimo=excluded.minimo,
+                                reposicao=excluded.reposicao, atualizado_por=excluded.atualizado_por, atualizado_em=excluded.atualizado_em""",
+                         (dono, body.produto_id, desc, body.minimo, body.reposicao, quem))
+            if body.produto_id is None:   # UNIQUE não pega NULL: garante uma linha só
+                conn.execute("""DELETE FROM estoque_cliente_minimo WHERE dono=? AND produto_id IS NULL AND descricao=?
+                                AND id NOT IN (SELECT MAX(id) FROM estoque_cliente_minimo WHERE dono=? AND produto_id IS NULL AND descricao=?)""",
+                             (dono, desc, dono, desc))
+            aviso = _checar_minimo(conn, body.cliente_id, body.produto_id, desc, quem)
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'estoque_cliente_minimo', 'pedidos_clientes', ?, ?, '', ?)""",
+                     (quem, body.cliente_id, f"{('Rede ' + rede) if rede else 'Cliente'} · {desc}",
+                      f"mínimo {body.minimo:g} / reposição {body.reposicao:g}"))
+        conn.commit()
+        return {"mensagem": "Estoque mínimo salvo" if body.minimo > 0 else "Controle de mínimo desligado",
+                "avisos": [aviso] if aviso else []}
+    finally:
+        conn.close()
+
+
+class DecisaoReposicaoIn(BaseModel):
+    quantidade: Optional[float] = None
+    motivo: Optional[str] = ""
+
+
+def _reposicao_para_decidir(conn, rid: int, current_user: dict):
+    _escopo_estoque_cliente(current_user)
+    r = conn.execute("SELECT * FROM estoque_cliente_reposicao WHERE id=?", (rid,)).fetchone()
+    if not r:
+        raise HTTPException(404, "Reposição não encontrada")
+    if r["status"] != "pendente":
+        raise HTTPException(400, "Esta reposição já foi decidida.")
+    if not _pode_ver_dono(conn, current_user, r["cliente_id"]):
+        raise HTTPException(403, "Cliente não é seu.")
+    return r
+
+
+@router.post("/estoque-cliente/reposicao/{rid}/aprovar")
+def aprovar_reposicao(rid: int, body: DecisaoReposicaoIn, current_user: dict = Depends(get_current_user)):
+    """Cria o pedido de reposição (REP-xxxx) marcado para o estoque do cliente, copiando cliente,
+    vendedor, produto, descrição, preço e informações de produção do último pedido de estoque."""
+    conn = get_conn()
+    try:
+        r = _reposicao_para_decidir(conn, rid, current_user)
+        qtd = float(body.quantidade or r["quantidade"] or 0)
+        if qtd <= 0:
+            raise HTTPException(400, "Informe a quantidade.")
+        mod = conn.execute("SELECT * FROM pedidos WHERE id=?", (r["origem_pedido_id"],)).fetchone() if r["origem_pedido_id"] else None
+        item_mod = None
+        if mod:
+            for it in conn.execute("SELECT * FROM pedidos_itens WHERE pedido_id=? ORDER BY id", (mod["id"],)):
+                if (it["produto_id"] or 0) == (r["produto_id"] or 0):
+                    item_mod = it
+                    if _desc_estoque(it["descricao"]) == r["descricao"]:
+                        break
+        seq = conn.execute("SELECT COUNT(*) FROM pedidos WHERE numero_pedido LIKE 'REP-%'").fetchone()[0] + 1
+        numero = f"REP-{seq:04d}"
+        while conn.execute("SELECT 1 FROM pedidos WHERE numero_pedido=?", (numero,)).fetchone():
+            seq += 1
+            numero = f"REP-{seq:04d}"
+        rede = _rede_do_cliente(conn, r["cliente_id"]) if r["dono"].startswith("R:") else None
+        obs = (f"Reposição do estoque do cliente{(' · Rede ' + rede) if rede else ''}: saldo {_n_br(r['saldo'])} "
+               f"chegou no mínimo {_n_br(r['minimo'])}.")
+        if mod:
+            obs += f" Mesma arte do pedido {mod['numero_pedido']}."
+        quem = _nome_usuario(current_user)
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO pedidos (numero_pedido, cliente_id, prazo_entrega, vendedor, vendedor_usuario_id,
+                       observacoes, status, para_estoque_cliente)
+                       VALUES (?, ?, '', ?, ?, ?, 'aberto', 1)""",
+                    (numero, r["cliente_id"], (mod["vendedor"] if mod else None),
+                     (mod["vendedor_usuario_id"] if mod else None), obs))
+        pid = cur.lastrowid
+        if mod and "info_observacao" in mod.keys() and mod["info_observacao"]:
+            cur.execute("UPDATE pedidos SET info_observacao=?, info_atualizado_por=?, info_atualizado_em=datetime('now','localtime') WHERE id=?",
+                        (mod["info_observacao"], quem, pid))
+        cur.execute("""INSERT INTO pedidos_itens (pedido_id, produto_id, descricao, quantidade, unidade, valor_unitario,
+                       desconto, qtd_produzida, status) VALUES (?,?,?,?,?,?,0,0,'aberto')""",
+                    (pid, r["produto_id"], (item_mod["descricao"] if item_mod else r["descricao"]), qtd,
+                     (item_mod["unidade"] if item_mod else "un") or "un",
+                     (item_mod["valor_unitario"] if item_mod else 0) or 0))
+        _marcar_usuario_hist(conn, pid, current_user)
+        cur.execute("""UPDATE estoque_cliente_reposicao SET status='aprovada', pedido_id=?, quantidade=?,
+                       decidido_por=?, decidido_em=datetime('now','localtime') WHERE id=?""", (pid, qtd, quem, rid))
+        cur.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                       VALUES (?, 'aprovar_reposicao', 'pedidos', ?, ?, '', ?)""",
+                    (quem, pid, f"Reposição {numero} · {r['descricao']}", f"{qtd:g}"))
+        conn.commit()
+        return {"mensagem": f"Pedido de reposição {numero} criado ({_n_br(qtd)} un) e enviado para a produção.",
+                "pedido_id": pid, "numero_pedido": numero}
+    finally:
+        conn.close()
+
+
+@router.post("/estoque-cliente/reposicao/{rid}/recusar")
+def recusar_reposicao(rid: int, body: DecisaoReposicaoIn, current_user: dict = Depends(get_current_user)):
+    conn = get_conn()
+    try:
+        _reposicao_para_decidir(conn, rid, current_user)
+        motivo = (body.motivo or "").strip()
+        if len(motivo) < 3:
+            raise HTTPException(400, "Informe o motivo.")
+        conn.execute("""UPDATE estoque_cliente_reposicao SET status='recusada', motivo=?, decidido_por=?,
+                        decidido_em=datetime('now','localtime') WHERE id=?""", (motivo, _nome_usuario(current_user), rid))
+        conn.commit()
+        return {"mensagem": "Reposição recusada. Ela volta a ser sugerida na próxima saída que deixar o saldo no mínimo."}
     finally:
         conn.close()
 
@@ -2274,7 +2756,7 @@ class SaldoLoteIn(BaseModel):
 def saldo_lote_estoque_cliente(body: SaldoLoteIn, current_user: dict = Depends(get_current_user)):
     """Saldo inicial com vários produtos de uma vez para o mesmo cliente (tudo ou nada)."""
     if not _pode_mexer_estoque_cliente(current_user):
-        raise HTTPException(403, "Só o Gestor ou o Estoque podem lançar no estoque do cliente.")
+        raise HTTPException(403, "Só o Gestor pode lançar no estoque do cliente.")
     if not (body.observacao or "").strip():
         raise HTTPException(400, "Informe o motivo.")
     itens = [i for i in body.itens if (i.descricao or "").strip() and (i.quantidade or 0) > 0]
@@ -2406,14 +2888,9 @@ def marcar_para_estoque(id: int, body: ParaEstoqueIn, current_user: dict = Depen
         if ped["status"] in STATUS_LIBERADOS + STATUS_CONCLUIDOS:
             raise HTTPException(400, "O pedido já foi liberado para a Expedição — não dá mais para mudar o destino.")
         if not body.ativo and ped["status"] == "em_estoque":
-            neg = conn.execute("""
-                SELECT m.descricao FROM estoque_cliente_mov m
-                WHERE m.cliente_id = (SELECT cliente_id FROM pedidos WHERE id=?)
-                GROUP BY m.cliente_id, COALESCE(m.produto_id,0), m.descricao
-                HAVING SUM(CASE WHEN m.pedido_id = ? AND m.tipo = 'entrada' THEN 0 ELSE m.quantidade END) < 0
-            """, (id, id)).fetchone()
+            neg = _estoque_ja_usado(conn, id)
             if neg:
-                raise HTTPException(400, f"Parte deste estoque ({neg['descricao']}) já foi entregue — não dá para desmarcar.")
+                raise HTTPException(400, f"Parte deste estoque ({neg}) já foi entregue — não dá para desmarcar.")
         cur = conn.cursor()
         cur.execute("UPDATE pedidos SET para_estoque_cliente=? WHERE id=?", (1 if body.ativo else 0, id))
         novo = _recalc_status_pedido(cur, id)
@@ -2696,10 +3173,11 @@ def ficha_cliente(cid: int, current_user: dict = Depends(get_current_user)):
         total = sum(p["valor_total"] or 0 for p in vendas)
         estoque = []
         try:
-            estoque = [dict(r) for r in conn.execute("""
+            _ids_e = _dono_do_cliente(conn, cid)[2]     # cliente de rede: o estoque é da rede
+            estoque = [dict(r) for r in conn.execute(f"""
                 SELECT descricao, produto_id, SUM(quantidade) AS saldo FROM estoque_cliente_mov
-                WHERE cliente_id = ? GROUP BY produto_id, descricao HAVING SUM(quantidade) > 0
-                ORDER BY descricao""", (cid,)).fetchall()]
+                WHERE cliente_id IN ({",".join("?" * len(_ids_e))}) GROUP BY produto_id, descricao HAVING SUM(quantidade) > 0
+                ORDER BY descricao""", _ids_e).fetchall()]
         except Exception:
             pass
         c = dict(cli)
@@ -4930,14 +5408,9 @@ def deletar_pedido(id: int, current_user = Depends(get_current_user)):
         cur.execute("DELETE FROM pedidos_remessas WHERE pedido_id=?", (id,))
         # Estoque do cliente: entrega excluída devolve o saldo; pedido de origem excluído tira a entrada
         if cur.execute("SELECT 1 FROM estoque_cliente_mov WHERE pedido_id=? AND tipo='entrada' LIMIT 1", (id,)).fetchone():
-            neg = cur.execute("""
-                SELECT m.descricao FROM estoque_cliente_mov m
-                WHERE m.cliente_id = (SELECT cliente_id FROM pedidos WHERE id=?)
-                GROUP BY m.cliente_id, COALESCE(m.produto_id,0), m.descricao
-                HAVING SUM(CASE WHEN m.pedido_id = ? AND m.tipo = 'entrada' THEN 0 ELSE m.quantidade END) < 0
-            """, (id, id)).fetchone()
+            neg = _estoque_ja_usado(conn, id)
             if neg:
-                raise HTTPException(400, f"Não dá para excluir: parte deste estoque ({neg['descricao']}) já foi entregue ao cliente.")
+                raise HTTPException(400, f"Não dá para excluir: parte deste estoque ({neg}) já foi entregue ao cliente.")
         cur.execute("DELETE FROM estoque_cliente_mov WHERE pedido_id=?", (id,))
         nf_pdf = cur.execute("SELECT nf_arquivo FROM pedidos WHERE id=?", (id,)).fetchone()
         cur.execute("DELETE FROM pedidos WHERE id=?", (id,))
