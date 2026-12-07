@@ -267,6 +267,11 @@ async function carregarAcessoPrincipal() {
   try {
     me = await api('/auth/me');
     window.usuarioLogado = me;
+    // Estoque do cliente: só o gestor e quem vende (o Estoque confirma a baixa na caixa Pedidos SAC)
+    try {
+      const tEc = document.getElementById('tab-estcliente');
+      if (tEc && !(me.role === 'gestor' || me.role === 'comercial' || me.tambem_vendedor)) tEc.style.display = 'none';
+    } catch (e) {}
     // Quem não é do Comercial mas "também é vendedor" ganha o atalho para o portal do vendedor
     try {
       if (me.tambem_vendedor && me.role !== 'comercial' && !document.getElementById('btn-meus-pedidos-vend')) {
