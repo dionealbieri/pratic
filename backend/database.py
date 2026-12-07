@@ -1639,6 +1639,38 @@ def _migrar_estoque_cliente(conn):
         alterado_por TEXT,
         alterado_em TEXT DEFAULT (datetime('now','localtime')))""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_estcli_pedido ON estoque_cliente_mov(pedido_id)")
+    # Baixa pela venda do SAC: de qual pedido de estoque saiu (saldo por pedido de origem) e qual venda
+    cols_ec = [r[1] for r in conn.execute("PRAGMA table_info(estoque_cliente_mov)").fetchall()]
+    for col, tipo in (("origem_pedido_id", "INTEGER"), ("origem_mov_id", "INTEGER"), ("sac_venda", "TEXT")):
+        if col not in cols_ec:
+            conn.execute(f"ALTER TABLE estoque_cliente_mov ADD COLUMN {col} {tipo}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_estcli_origem ON estoque_cliente_mov(origem_pedido_id)")
+    # Estoque mínimo por "dono" do estoque: a rede (R:<nome>) ou o cliente sem rede (C:<id>)
+    conn.execute("""CREATE TABLE IF NOT EXISTS estoque_cliente_minimo (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        dono TEXT NOT NULL,
+        produto_id INTEGER,
+        descricao TEXT NOT NULL,
+        minimo REAL NOT NULL DEFAULT 0,
+        reposicao REAL NOT NULL DEFAULT 0,      -- quantidade do pedido de reposição
+        atualizado_por TEXT,
+        atualizado_em TEXT DEFAULT (datetime('now','localtime')),
+        UNIQUE(dono, produto_id, descricao))""")
+    # Reposição sugerida quando o saldo chega no mínimo: nasce PENDENTE; o pedido só é criado na aprovação
+    conn.execute("""CREATE TABLE IF NOT EXISTS estoque_cliente_reposicao (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        dono TEXT NOT NULL,
+        cliente_id INTEGER NOT NULL,            -- cliente do pedido de reposição (o do pedido de estoque copiado)
+        produto_id INTEGER,
+        descricao TEXT NOT NULL,
+        saldo REAL, minimo REAL, quantidade REAL,
+        origem_pedido_id INTEGER,               -- pedido de estoque usado como modelo (arte, vendedor, preço)
+        status TEXT NOT NULL DEFAULT 'pendente', -- pendente | aprovada | recusada
+        motivo TEXT,
+        pedido_id INTEGER,
+        criado_em TEXT DEFAULT (datetime('now','localtime')),
+        criado_por TEXT,
+        decidido_por TEXT, decidido_em TEXT)""")
     conn.commit()
 
 
