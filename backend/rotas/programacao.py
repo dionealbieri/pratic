@@ -589,6 +589,7 @@ SELOS = {
     "atrasado":   {"ordem": 1, "rotulo": "ATRASADO"},
     "urgente":    {"ordem": 2, "rotulo": "URGENTE"},
     "no_prazo":   {"ordem": 3, "rotulo": "NO PRAZO"},
+    "proximo_ano": {"ordem": 9, "rotulo": "PRÓXIMO ANO"},   # corte de ano: fim da fila (rótulo vem da configuração)
 }
 
 
@@ -669,10 +670,13 @@ def _chave_regra(p):
 
 
 def _montar_fila(conn, data: str, u) -> dict:
+    import corte_ano
     hoje = _hoje()
     urg = _int_cfg(conn, "urgencia_dias", 3)
+    ca = corte_ano.config(conn)
     rows = conn.execute("""
-        SELECT p.*, c.razao_social, c.nome_fantasia, c.cidade, c.uf, uv.nome AS vendedor_nome
+        SELECT p.*, """ + corte_ano.sql_flag(conn, "p", ca) + """ AS proximo_ano,
+               c.razao_social, c.nome_fantasia, c.cidade, c.uf, uv.nome AS vendedor_nome
         FROM pedidos p
         JOIN pedidos_clientes c ON c.id = p.cliente_id
         LEFT JOIN usuarios uv ON uv.id = p.vendedor_usuario_id
@@ -689,13 +693,16 @@ def _montar_fila(conn, data: str, u) -> dict:
         if a_prod <= 0:
             continue   # nada a produzir (só revenda, ou já produzido)
         selo, dias = _classificar(r, hoje, urg)
+        if r["proximo_ano"] and selo != "prioridade":
+            selo = "proximo_ano"
         lista.append({
             "id": r["id"], "numero": r["numero_pedido"],
             "cliente": r["nome_fantasia"] or r["razao_social"], "razao_social": r["razao_social"],
             "cidade": r["cidade"], "uf": r["uf"],
             "vendedor": r["vendedor_nome"] or r["vendedor"] or "",
             "prazo": r["prazo_entrega"], "dias": dias, "criado_em": r["created_at"],
-            "status": r["status"], "selo": selo, "selo_rotulo": SELOS[selo]["rotulo"],
+            "status": r["status"], "selo": selo,
+            "selo_rotulo": ("📅 " + ca["rotulo"].upper()) if selo == "proximo_ano" else SELOS[selo]["rotulo"],
             "prioridade_status": r["prioridade_status"], "prioridade_motivo": r["prioridade_motivo"],
             "prioridade_decidida_por": r["prioridade_decidida_por"], "prioridade_decidida_em": r["prioridade_decidida_em"],
             "cor_impressao": r["info_cor_impressao"], "marca": r["info_marca"],
@@ -711,8 +718,8 @@ def _montar_fila(conn, data: str, u) -> dict:
         # prioridade aprovada fica sempre no topo, mesmo com a ordem ajustada à mão
         lista.sort(key=lambda p: (0 if p["selo"] == "prioridade" else 1,
                                   (0, ordem[p["id"]]) if p["id"] in ordem else (1, p["posicao_regra"])))
-    # Pulados no dia vão para o fim (voltam na próxima programação)
-    lista.sort(key=lambda p: 1 if p["pulo"] else 0)
+    # Pedidos do próximo ano (corte de ano) e pulados no dia vão para o fim
+    lista.sort(key=lambda p: (1 if p["pulo"] else 0, 1 if p["selo"] == "proximo_ano" else 0))
     pos = 0
     for p in lista:
         if not p["pulo"]:
@@ -731,6 +738,7 @@ def _montar_fila(conn, data: str, u) -> dict:
         "urgencia_dias": urg, "prioridade_limite": _int_cfg(conn, "prioridade_limite", 3),
         "prioridades_ativas": _prioridades_ativas(conn),
         "gestor": _eh_gestor(u), "liberada": _liberada(conn),
+        "corte_ano": ca,
     }
     if _eh_gestor(u):
         out["prioridades_pendentes"] = [dict(r) for r in conn.execute("""
