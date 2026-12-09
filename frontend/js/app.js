@@ -267,6 +267,8 @@ async function carregarAcessoPrincipal() {
   try {
     me = await api('/auth/me');
     window.usuarioLogado = me;
+    // Corte de ano (📅 pedidos para o próximo ano): rótulo e datas para as etiquetas
+    _carregarCorteAno();
     // Estoque do cliente: só o gestor e quem vende (o Estoque confirma a baixa na caixa Pedidos SAC)
     try {
       const tEc = document.getElementById('tab-estcliente');
@@ -1715,7 +1717,7 @@ function switchProducaoPageTab(tab) {
     if (fim && !fim.value) fim.value = currentMonth();
     loadProdRelatorio();
   }
-  if (tab === 'feriados') loadFeriados();
+  if (tab === 'feriados') { loadFeriados(); loadCorteAnoCard(); }
 }
 window.switchProducaoPageTab = switchProducaoPageTab;
 
@@ -5165,6 +5167,102 @@ function _seloNovo(p) {
 }
 window._seloNovo = _seloNovo;
 
+// ─── Corte de ano: "📅 pedidos para o próximo ano" ───────────────────────────
+window._corteAno = window._corteAno || null;
+async function _carregarCorteAno() {
+  try { window._corteAno = await api('/pedidos/corte-ano'); } catch (e) { window._corteAno = null; }
+  return window._corteAno;
+}
+function _rotuloCorte() { return (window._corteAno && window._corteAno.rotulo) || 'Próximo ano'; }
+function _tagCorte(p) {
+  if (!Number(p && p.proximo_ano)) return '';
+  const rot = _escHtml(_rotuloCorte());
+  return ` <span title="Pedido para ${rot}: feito depois do corte de ano. Fica no fim da fila e não conta como atrasado até o início da produção." style="display:inline-block;margin-left:4px;background:rgba(59,130,246,.16);color:var(--accent2);border:1px solid rgba(59,130,246,.45);font-size:10px;font-weight:800;border-radius:6px;padding:2px 6px;vertical-align:middle;line-height:1.3;white-space:nowrap">📅 ${rot}</span>`;
+}
+window._tagCorte = _tagCorte;
+window._carregarCorteAno = _carregarCorteAno;
+
+// Card do gestor: liga/desliga o corte de ano, datas e rótulo (Produção → Feriados e corte de ano)
+async function loadCorteAnoCard() {
+  const el = document.getElementById('corte-ano-card');
+  if (!el) return;
+  const c = await _carregarCorteAno();
+  if (!c) { el.style.display = 'none'; return; }
+  el.style.display = '';
+  const ct = c.contagem || {};
+  const dis = c.pode_editar ? '' : 'disabled';
+  const sit = !c.ativo ? '<span style="color:var(--muted)">Desligado</span>'
+    : c.encerrado ? `<span style="color:var(--success)">Encerrado: a produção de ${_escHtml(c.rotulo)} já começou (${fmtDate(c.inicio)}) — as etiquetas sumiram</span>`
+    : c.vigente ? `<span style="color:var(--accent2)">Valendo: <b>${ct.proximo || 0}</b> pedido(s) em aberto para ${_escHtml(c.rotulo)} · <b>${ct.agora || 0}</b> produzir agora${ct.excecoes ? ' · ' + ct.excecoes + ' exceção(ões)' : ''}</span>`
+    : '<span style="color:var(--muted)">Informe a data de corte</span>';
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <div style="font-weight:800;font-size:15px">📅 Corte de ano — pedidos para o próximo ano</div>
+      <div style="font-size:13px">${sit}</div>
+    </div>
+    <p style="color:var(--muted);font-size:12px;margin:0 0 12px">Pedido lançado no SAC <b>depois</b> da data de corte ganha a etiqueta e vai para o fim da fila. Ele não aparece como atrasado até a data de início (o prazo de entrega não muda). Deixe o início em branco até saber a data; quando chegar o dia, as etiquetas somem sozinhas. Cada pedido pode ter exceção (⏩ produzir agora / 📅 passar para o próximo ano) no detalhe do pedido.</p>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+      <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="ca-ativo" ${c.ativo ? 'checked' : ''} ${dis}> Ativo</label>
+      <div><label for="ca-corte" style="font-size:12px;color:var(--muted)">Data de corte (último dia que produz agora)</label><br><input type="date" id="ca-corte" value="${c.corte || ''}" ${dis}></div>
+      <div><label for="ca-inicio" style="font-size:12px;color:var(--muted)">Início da produção (pode ficar em branco)</label><br><input type="date" id="ca-inicio" value="${c.inicio || ''}" ${dis}></div>
+      <div><label for="ca-rotulo" style="font-size:12px;color:var(--muted)">Etiqueta</label><br><input type="text" id="ca-rotulo" maxlength="30" value="${_escHtml(c.rotulo_salvo || '')}" placeholder="${_escHtml(c.rotulo || 'Janeiro/2027')}" style="width:160px" ${dis}></div>
+      ${c.pode_editar ? '<button class="btn btn-primary" onclick="salvarCorteAno()">Salvar</button>' : '<span style="font-size:12px;color:var(--muted)">Só o gestor altera</span>'}
+    </div>`;
+}
+window.loadCorteAnoCard = loadCorteAnoCard;
+
+async function salvarCorteAno() {
+  const v = id => (document.getElementById(id) || {}).value || '';
+  try {
+    await api('/pedidos/corte-ano', 'PUT', {
+      ativo: document.getElementById('ca-ativo').checked,
+      corte: v('ca-corte'), inicio: v('ca-inicio'), rotulo: v('ca-rotulo').trim()
+    });
+    showAlert('Corte de ano salvo');
+    loadCorteAnoCard();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.salvarCorteAno = salvarCorteAno;
+
+// Exceção no pedido: ⏩ produzir agora / 📅 passar para o próximo ano / voltar à regra da data
+async function corteExcecao(id, acao, num) {
+  const rot = _rotuloCorte();
+  let motivo = '';
+  if (acao !== 'limpar') {
+    const txt = acao === 'agora' ? `Produzir o pedido ${num} AGORA (sai do grupo ${rot})?` : `Passar o pedido ${num} para ${rot}?`;
+    motivo = prompt(txt + '\n\nMotivo:');
+    if (motivo === null) return;
+    if (motivo.trim().length < 3) { showAlert('Informe o motivo', 'danger'); return; }
+  } else if (!confirm(`Voltar o pedido ${num} para a regra da data do SAC?`)) return;
+  try {
+    const r = await api('/pedidos/' + id + '/corte-excecao', 'POST', { acao, motivo: motivo.trim() });
+    showAlert(_escHtml(r.mensagem));
+    closeModal('modal-ped-detalhe');
+    if (typeof loadPedidos === 'function') loadPedidos();
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.corteExcecao = corteExcecao;
+
+function _blocoCortePedido(p) {
+  const c = window._corteAno;
+  if (!c || !c.vigente) return '';
+  const rot = _escHtml(c.rotulo);
+  const prox = Number(p.proximo_ano);
+  const exc = p.corte_excecao;
+  const pode = c.pode_excecao && !['enviado', 'retirado', 'entregue'].includes(p.status);
+  const dataRef = p.data_pedido_ref ? fmtDate(p.data_pedido_ref) : '—';
+  const motivo = exc ? `<div style="font-size:12px;color:var(--muted);margin-top:3px">Exceção: ${exc === 'agora' ? '⏩ produzir agora' : '📅 passado para ' + rot}${p.corte_excecao_motivo ? ' — ' + _escHtml(p.corte_excecao_motivo) : ''}${p.corte_excecao_por ? ' · ' + _escHtml(p.corte_excecao_por) : ''}</div>` : '';
+  const botoes = !pode ? '' : (exc
+    ? `<button class="btn btn-sm btn-secondary" onclick="corteExcecao(${p.id},'limpar','${_escHtml(p.numero_pedido)}')">↩ Voltar à regra da data</button>`
+    : prox
+      ? `<button class="btn btn-sm btn-primary" onclick="corteExcecao(${p.id},'agora','${_escHtml(p.numero_pedido)}')">⏩ Produzir agora</button>`
+      : `<button class="btn btn-sm btn-secondary" onclick="corteExcecao(${p.id},'proximo','${_escHtml(p.numero_pedido)}')">📅 Passar para ${rot}</button>`);
+  return `<div style="margin-bottom:14px;border:1px solid ${prox ? 'rgba(59,130,246,.5)' : 'var(--border)'};background:${prox ? 'rgba(59,130,246,.08)' : 'var(--surface2)'};border-radius:10px;padding:10px 14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+    <div style="flex:1;min-width:220px"><b>${prox ? '📅 Pedido para ' + rot : '✅ Produz agora'}</b>
+      <span style="font-size:12px;color:var(--muted)"> · pedido no SAC em ${dataRef} · corte ${fmtDate(c.corte)}${c.inicio ? ' · início ' + fmtDate(c.inicio) : ''}</span>${motivo}</div>
+    ${botoes}</div>`;
+}
+
 // Gestor autoriza o frete no lugar do vendedor (ex.: cliente ligou direto na empresa)
 async function autorizarFreteGestor(tipo, id, rotulo) {
   if (!confirm(`O cliente autorizou o frete de ${rotulo}?\n\nVai para a fila da Expedição (aguardando NF).`)) return;
@@ -6264,12 +6362,21 @@ async function gerarRelatorioAbertos() {
   const prazo = document.getElementById('rel-ab-prazo')?.value;
   if (vend) q.set('vendedor_id', vend);
   if (prazo) q.set('prazo_ate', prazo);
+  const grp = document.getElementById('rel-ab-grupo')?.value;
+  if (grp) q.set('grupo', grp);
   prev.innerHTML = '<p style="color:#666">Gerando...</p>';
   try {
     _relAbDados = await api('/pedidos/relatorio-abertos?' + q.toString());
   } catch (e) {
     prev.innerHTML = `<p style="color:#b91c1c">Não consegui gerar: ${_escHtml(e.message)}</p>`;
     return;
+  }
+  const ca = _relAbDados.corte_ano || {};
+  const gw = document.getElementById('rel-ab-grupo-wrap');
+  if (gw) {
+    gw.style.display = ca.vigente ? '' : 'none';
+    const gs = document.getElementById('rel-ab-grupo');
+    if (gs && ca.rotulo) gs.options[2].textContent = '📅 ' + ca.rotulo;
   }
   const sel = document.getElementById('rel-ab-vendedor');
   if (sel && (_relAbDados.vendedores || []).length) {
@@ -6288,16 +6395,21 @@ function _relAbHtml(d, comItens, comProduto) {
   const vendSel = document.getElementById('rel-ab-vendedor');
   const vendNome = vendSel && vendSel.value ? vendSel.options[vendSel.selectedIndex].text : '';
   const prazoAte = document.getElementById('rel-ab-prazo')?.value;
+  const ca = d.corte_ano || {};
+  const grpSel = document.getElementById('rel-ab-grupo');
+  const grpTxt = ca.vigente && grpSel && grpSel.value ? grpSel.options[grpSel.selectedIndex].text : '';
   const filtros = [
     'Status: ' + (d.filtro_status || []).map(s => _REL_AB_NOME[s] || s).join(', '),
     vendNome ? 'Vendedor: ' + vendNome : '',
     prazoAte ? 'Prazo até ' + _relAbData(prazoAte) : '',
+    grpTxt ? 'Grupo: ' + grpTxt : '',
   ].filter(Boolean).join(' · ');
 
   let h = `<div style="font-size:11px;color:#555;margin-bottom:10px">Gerado em ${_escHtml(d.gerado_em)} · ${_escHtml(filtros)}</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
       ${card('Pedidos', r.pedidos || 0)}
       ${card('Atrasados', r.atrasados || 0, (r.atrasados ? '#b91c1c' : '#111'))}
+      ${ca.vigente ? card('📅 ' + _escHtml(ca.rotulo), r.proximo_ano || 0, '#1d4ed8') : ''}
       ${card('Vencem em até 3 dias', r.vence_3d || 0, (r.vence_3d ? '#b45309' : '#111'))}
       ${card('Itens a produzir', r.itens_pendentes || 0)}
       ${card('Falta produzir (un.)', _relAbNum(r.falta_produzir))}
@@ -6308,18 +6420,19 @@ function _relAbHtml(d, comItens, comProduto) {
   if (!(d.pedidos || []).length) {
     h += '<p style="color:#555">Nenhum pedido com esses filtros.</p>';
   } else {
-    h += `<div style="font-weight:700;font-size:13px;margin:4px 0 6px">Pedidos por prazo (atrasados primeiro)</div>
+    h += `<div style="font-weight:700;font-size:13px;margin:4px 0 6px">Pedidos por prazo (atrasados primeiro${ca.vigente && r.proximo_ano ? '; os de ' + _escHtml(ca.rotulo) + ' no fim' : ''})</div>
       <table style="width:100%;border-collapse:collapse;margin-bottom:18px"><thead><tr>
         <th ${th}>Nº</th><th ${th}>Cliente</th><th ${th}>Vendedor</th><th ${th}>Pedido em</th><th ${th}>Prazo</th>
         <th ${th}>Dias</th><th ${th}>Status</th><th ${th}>Produção</th><th ${th}>Origem</th></tr></thead><tbody>`;
     for (const p of d.pedidos) {
       let diasTxt = '—', diasCor = '#666';
-      if (p.dias !== null && p.dias !== undefined) {
+      if (p.proximo_ano) { diasTxt = '📅 ' + _escHtml(ca.rotulo || 'Próximo ano'); diasCor = '#1d4ed8'; }
+      else if (p.dias !== null && p.dias !== undefined) {
         if (p.dias < 0) { diasTxt = `Atrasado ${-p.dias}d`; diasCor = '#b91c1c'; }
         else if (p.dias === 0) { diasTxt = 'Hoje'; diasCor = '#b45309'; }
         else { diasTxt = p.dias + 'd'; diasCor = p.dias <= 3 ? '#b45309' : '#111'; }
       }
-      const bg = p.dias !== null && p.dias < 0 ? 'background:#fef2f2;' : '';
+      const bg = p.proximo_ano ? 'background:#eff6ff;' : p.dias !== null && p.dias < 0 ? 'background:#fef2f2;' : '';
       h += `<tr style="${bg}">
         <td ${td}><b>${_escHtml(p.numero_pedido)}</b>${p.prioridade ? ' <span title="Prioridade aprovada">⭐</span>' : ''}</td>
         <td ${td}>${_escHtml(p.cliente)}</td>
@@ -6494,7 +6607,9 @@ async function loadFila() {
   const grupos={};
   itens.forEach(i=>{const k=i.pedido_id;if(!grupos[k])grupos[k]={pedido:i,itens:[]};grupos[k].itens.push(i);});
   let pedidosOrdenados = Object.values(grupos).sort((a,b) => {
-    return (a.pedido.dias_restantes||99) - (b.pedido.dias_restantes||99);
+    // pedidos do próximo ano (corte de ano) vão para o fim da fila
+    return (Number(a.pedido.proximo_ano||0) - Number(b.pedido.proximo_ano||0))
+      || ((a.pedido.dias_restantes||99) - (b.pedido.dias_restantes||99));
   });
 
   const busca = document.getElementById('ped-fila-busca')?.value.trim().toLowerCase() || '';
@@ -6506,7 +6621,8 @@ async function loadFila() {
 
   // Contar totais para resumo
   const totalPedidos = pedidosOrdenados.length;
-  const urgentes = pedidosOrdenados.filter(g => Math.round(g.pedido.dias_restantes) <= 3).length;
+  const urgentes = pedidosOrdenados.filter(g => !Number(g.pedido.proximo_ano) && Math.round(g.pedido.dias_restantes) <= 3).length;
+  const qtdProx = pedidosOrdenados.filter(g => Number(g.pedido.proximo_ano)).length;
 
   const resumoEl = document.getElementById('ped-fila-resumo');
   if (resumoEl) resumoEl.innerHTML = `
@@ -6516,6 +6632,9 @@ async function loadFila() {
       ${urgentes>0?`<div style="background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);border-radius:8px;padding:8px 14px;font-size:13px;color:var(--danger)">
         🔴 <strong>${urgentes}</strong> urgente(s) — prazo ≤ 3 dias
       </div>`:''}
+      ${qtdProx>0?`<div style="background:rgba(59,130,246,.1);border:1px solid rgba(59,130,246,.35);border-radius:8px;padding:8px 14px;font-size:13px;color:var(--accent2)">
+        📅 <strong>${qtdProx}</strong> para ${_escHtml(_rotuloCorte())} (no fim da fila)
+      </div>`:''}
       <button class="btn btn-sm btn-secondary" onclick="toggleTodasFilas(true)" style="margin-left:auto">↕ Expandir todos</button>
       <button class="btn btn-sm btn-secondary" onclick="toggleTodasFilas(false)">↕ Recolher todos</button>
   `;
@@ -6523,9 +6642,10 @@ async function loadFila() {
     ${pedidosOrdenados.map(g => {
       const p=g.pedido;
       const dias=Math.round(p.dias_restantes);
-      const diasCor=dias<0?'var(--danger)':dias<=3?'var(--danger)':dias<=7?'var(--warn)':'var(--success)';
-      const diasLabel=dias<0?`⚠ Vencido há ${Math.abs(dias)}d`:dias===0?'⚠ Vence hoje!':`${dias}d restantes`;
-      const urgente = dias <= 3;
+      const prox=Number(p.proximo_ano||0);
+      const diasCor=prox?'var(--accent2)':dias<0?'var(--danger)':dias<=3?'var(--danger)':dias<=7?'var(--warn)':'var(--success)';
+      const diasLabel=prox?`📅 ${_escHtml(_rotuloCorte())}`:dias<0?`⚠ Vencido há ${Math.abs(dias)}d`:dias===0?'⚠ Vence hoje!':`${dias}d restantes`;
+      const urgente = !prox && dias <= 3;
       const produzidos = g.itens.filter(_itemProduzido).length;
       const totalItens = g.itens.length;
       const pctGeral = Math.round((produzidos/totalItens)*100);
@@ -6560,7 +6680,7 @@ async function loadFila() {
         <div onclick="toggleFilaCard('${cardId}')" style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;user-select:none">
           <div style="display:flex;align-items:center;gap:12px;flex:1;min-width:0">
             <div>
-              <div style="font-family:var(--font-head);font-size:15px;font-weight:700">${p.numero_pedido}</div>
+              <div style="font-family:var(--font-head);font-size:15px;font-weight:700">${p.numero_pedido}${_tagCorte(p)}</div>
               <div style="font-size:12px;color:var(--muted);margin-top:2px">${p.cliente_nome}</div>
             </div>
             <!-- Progresso geral -->
@@ -6731,11 +6851,13 @@ async function loadPedidos() {
         : ` <span title="Itens de revenda já separados" style="display:inline-block;font-size:10px;font-weight:600;background:var(--surface2);color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:1px 6px;margin-left:4px;white-space:nowrap">📦 revenda ✓</span>`;
     }
     return `<tr>
-      <td style="white-space:nowrap"><strong>${p.numero_pedido}</strong>${_seloNovo(p)}</td>
+      <td style="white-space:nowrap"><strong>${p.numero_pedido}</strong>${_seloNovo(p)}${_tagCorte(p)}</td>
       <td>${p.cliente_nome}${revBadge}</td>
       <td>${p.vendedor || '—'}</td>
       <td>${fmtDate(p.prazo_entrega)}</td>
-      <td style="color:${(p.status_efetivo||p.status)==='em_estoque'?'var(--muted)':diasCor};font-weight:700"${(p.status_efetivo||p.status)==='em_estoque'?' title="Produzido e guardado no estoque do cliente: o prazo não conta mais"':''}>${(p.status_efetivo||p.status)==='em_estoque'?'—':dias<0?'Vencido':dias+'d'}</td>
+      ${Number(p.proximo_ano) && !['enviado','retirado','entregue','em_estoque'].includes(p.status_efetivo||p.status)
+        ? `<td style="color:var(--accent2);font-weight:700" title="Pedido para ${_escHtml(_rotuloCorte())}: não conta como atrasado até o início da produção">📅</td>`
+        : `<td style="color:${(p.status_efetivo||p.status)==='em_estoque'?'var(--muted)':diasCor};font-weight:700"${(p.status_efetivo||p.status)==='em_estoque'?' title="Produzido e guardado no estoque do cliente: o prazo não conta mais"':''}>${(p.status_efetivo||p.status)==='em_estoque'?'—':dias<0?'Vencido':dias+'d'}</td>`}
       <td>${p.itens_produzidos}/${p.total_itens}</td>
       <td><span class="pill ${STATUS_PILL_PED[p.status_efetivo||p.status]}">${STATUS_LABEL_PED[p.status_efetivo||p.status]}</span>${(p.marca_divergente||0) > 0 ? `<div style="margin-top:4px"><span class="pill pill-danger" style="cursor:pointer;white-space:nowrap" title="A Produção lançou uma marca que não está no pedido. Abra o pedido e use 🔁 Corrigir marca (ou corrija o pedido), senão o estoque baixa da marca errada." onclick="verDetalhesPedido(${p.id})">⚠ Marca divergente</span></div>` : ''}</td>
       <td class="flex gap-2">
@@ -7147,7 +7269,9 @@ async function verDetalhesPedido(id) {
   const dias=Math.round(p.dias_restantes);
   const diasCor=dias<0?'var(--danger)':dias<=3?'var(--warn)':'var(--success)';
   document.getElementById('modal-ped-det-title').textContent='Pedido '+p.numero_pedido;
+  if (!window._corteAno) await _carregarCorteAno();
   document.getElementById('modal-ped-det-content').innerHTML=`
+    ${_blocoCortePedido(p)}
     <div class="cards-grid" style="margin-bottom:16px">
       <div class="card"><div class="card-label">Cliente</div><div style="font-weight:600">${p.cliente_nome}</div></div>
       <div class="card"><div class="card-label">Prazo</div><div style="font-family:var(--font-head);font-weight:800;color:${diasCor}">${fmtDate(p.prazo_entrega)}</div></div>
@@ -14286,6 +14410,7 @@ const PROG_SELO_ESTILO = {
   atrasado:   'background:rgba(239,68,68,.15);color:#f87171',
   urgente:    'background:rgba(249,115,22,.16);color:#fb923c',
   no_prazo:   'background:rgba(16,185,129,.15);color:#34d399',
+  proximo_ano: 'background:rgba(59,130,246,.16);color:#60a5fa',
 };
 let _progFila = null;
 
@@ -14319,11 +14444,14 @@ async function loadProgramacao() {
   document.getElementById('prog-urg-dias').textContent = f.urgencia_dias;
   document.getElementById('prog-btn-regra').style.display = f.ordem_manual ? '' : 'none';
   const c = f.contadores;
-  const card = (k, n, sub) => `<div class="card" style="padding:14px 16px"><span class="pill" style="${PROG_SELO_ESTILO[k]};font-weight:800">${{prioridade:'PRIORIDADE',atrasado:'ATRASADO',urgente:'URGENTE',no_prazo:'NO PRAZO'}[k]}</span>
+  const card = (k, n, sub) => `<div class="card" style="padding:14px 16px"><span class="pill" style="${PROG_SELO_ESTILO[k]};font-weight:800">${{prioridade:'PRIORIDADE',atrasado:'ATRASADO',urgente:'URGENTE',no_prazo:'NO PRAZO',proximo_ano:'📅 ' + _escHtml(((f.corte_ano||{}).rotulo||'PRÓXIMO ANO')).toUpperCase()}[k]}</span>
     <div style="font-family:var(--font-head);font-size:26px;font-weight:800;margin-top:6px">${n}${sub ? ` <span style="font-size:13px;font-weight:500;color:var(--muted)">${sub}</span>` : ''}</div></div>`;
   document.getElementById('prog-contadores').innerHTML =
     card('prioridade', f.prioridades_ativas, `de ${f.prioridade_limite} permitidas`) + card('atrasado', c.atrasado) +
-    card('urgente', c.urgente, `até ${f.urgencia_dias} dias`) + card('no_prazo', c.no_prazo);
+    card('urgente', c.urgente, `até ${f.urgencia_dias} dias`) + card('no_prazo', c.no_prazo) +
+    (c.proximo_ano ? card('proximo_ano', c.proximo_ano, 'no fim da fila') : '');
+  { const ca = f.corte_ano || {}, lg = document.getElementById('prog-leg-corte');
+    if (lg) { lg.style.display = ca.vigente ? '' : 'none'; const rt = document.getElementById('prog-leg-corte-rot'); if (rt) rt.textContent = String(ca.rotulo || 'Próximo ano').toUpperCase(); } }
   document.getElementById('prog-confirmada').innerHTML = f.confirmada
     ? `<div style="background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.35);border-radius:10px;padding:10px 14px;font-size:13px">✅ Programação de ${fmtDate(f.data)} confirmada por <b>${_escHtml(f.confirmada.confirmado_por || '')}</b> em ${_escHtml(String(f.confirmada.confirmado_em || '').slice(11, 16))}. Se mudar a ordem, confirme de novo.</div>`
     : `<div style="background:rgba(240,180,41,.08);border:1px solid rgba(240,180,41,.35);border-radius:10px;padding:10px 14px;font-size:13px">Programação de ${fmtDate(f.data)} ainda <b>não confirmada</b>.</div>`;
