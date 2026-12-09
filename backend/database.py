@@ -1611,6 +1611,10 @@ def _migrar_estoque_cliente(conn):
         conn.execute("ALTER TABLE pedidos ADD COLUMN para_estoque_cliente INTEGER DEFAULT 0")
     if "origem_estoque_cliente" not in cols:
         conn.execute("ALTER TABLE pedidos ADD COLUMN origem_estoque_cliente INTEGER DEFAULT 0")
+    # Corte de ano: exceção por pedido ('agora' = produzir já; 'proximo' = fica para o próximo ano)
+    for col in ("corte_excecao", "corte_excecao_motivo", "corte_excecao_por", "corte_excecao_em"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE pedidos ADD COLUMN {col} TEXT")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS estoque_cliente_mov (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
