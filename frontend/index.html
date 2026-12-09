@@ -220,7 +220,7 @@
         <button class="btn btn-secondary" id="prodpg-tab-painel" onclick="switchProducaoPageTab('painel')" style="border-color:var(--accent);color:var(--accent)">🔔 Painel do Dia</button>
         <button class="btn btn-secondary" id="prodpg-tab-lancamentos" onclick="switchProducaoPageTab('lancamentos')">📋 Lançamentos</button>
         <button class="btn btn-secondary" id="prodpg-tab-relatorios" onclick="switchProducaoPageTab('relatorios')">📊 Relatórios</button>
-        <button class="btn btn-secondary" id="prodpg-tab-feriados" onclick="switchProducaoPageTab('feriados')">🗓️ Feriados</button>
+        <button class="btn btn-secondary" id="prodpg-tab-feriados" onclick="switchProducaoPageTab('feriados')">🗓️ Feriados e corte de ano</button>
       </div>
 
       <div id="prodpg-content-painel">
@@ -317,6 +317,7 @@
       </div>
 
       <div id="prodpg-content-feriados" style="display:none">
+        <div id="corte-ano-card" class="card" style="display:none;margin-bottom:18px;padding:16px"></div>
         <div class="flex items-center justify-between mb-4" style="flex-wrap:wrap;gap:12px">
           <div class="flex gap-2 items-center" style="flex-wrap:wrap">
             <input type="date" id="feriado-data">
@@ -550,6 +551,7 @@
               <div><span class="pill pill-danger">2 · ATRASADO</span> o prazo já passou</div>
               <div><span class="pill pill-warn">3 · URGENTE</span> vence em até <b id="prog-urg-dias">3</b> dias</div>
               <div><span class="pill pill-success">4 · NO PRAZO</span> por ordem de chegada</div>
+              <div id="prog-leg-corte" style="display:none"><span class="pill" style="background:rgba(59,130,246,.16);color:#60a5fa">5 · 📅 <span id="prog-leg-corte-rot">PRÓXIMO ANO</span></span> pedido feito depois do corte de ano</div>
               <div style="color:var(--muted);font-size:12px">Pedido pulado no dia vai para o fim (motivo registrado) e volta na próxima programação.</div>
             </div>
           </div>
@@ -2794,6 +2796,12 @@
         <label for="rel-ab-prazo" style="font-size:12px;color:var(--muted)">Prazo até</label>
         <input type="date" id="rel-ab-prazo" title="Deixe vazio para todos os prazos">
       </div>
+      <div id="rel-ab-grupo-wrap" style="display:none">
+        <label for="rel-ab-grupo" style="font-size:12px;color:var(--muted)">Corte de ano</label>
+        <select id="rel-ab-grupo" style="min-width:160px" title="Pedidos feitos depois da data de corte ficam para o próximo ano">
+          <option value="">Todos</option><option value="agora">✅ Produzir agora</option><option value="proximo">📅 Próximo ano</option>
+        </select>
+      </div>
       <div style="display:flex;flex-direction:column;gap:4px;font-size:13px">
         <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="rel-ab-itens" checked onchange="_relAbRender()"> Itens de cada pedido</label>
         <label style="display:flex;gap:6px;align-items:center;margin:0;cursor:pointer"><input type="checkbox" id="rel-ab-produto" checked onchange="_relAbRender()"> Resumo por produto</label>
@@ -3500,9 +3508,9 @@
 </div>
 
 <script src="js/cotacao.js?v=20261117-cubado2"></script>
-<script src="js/estoque-cliente.js?v=20261207-estcli7"></script>
+<script src="js/estoque-cliente.js?v=20261209-corte1"></script>
 <script src="js/producao-cliente.js?v=20261204-pcli3"></script>
-<script src="js/app.js?v=20261207-estcli7"></script>
+<script src="js/app.js?v=20261209-corte1"></script>
 <script src="js/sac.js?v=20261207-sac15"></script>
 <script src="js/autorefresh.js?v=20261126b"></script>
 <script>
