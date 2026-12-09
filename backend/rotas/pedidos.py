@@ -4,6 +4,7 @@ from typing import Optional, List
 from database import get_conn
 import database as _database
 from fastapi.responses import FileResponse
+import corte_ano
 from auth_utils import get_current_user, eh_vendedor, vendedor_dono
 from rotas.producao import _reverter_estoque_producao, _registrar_estorno, _efeito_mov
 from vendedores import vincular_pedido, vincular_pedidos_sem_vendedor, separar_nomes, juntar_nomes
@@ -1534,8 +1535,11 @@ def listar_pedidos(status: Optional[str] = None, cliente_id: Optional[int] = Non
     # Vendedor (perfil Comercial) só enxerga os pedidos vinculados a ele
     so_do_vendedor = current_user.get("role") == "comercial"
     conn = get_conn()
+    _ca = corte_ano.config(conn)
     query = """
         SELECT p.*,
+               """ + corte_ano.sql_flag(conn, "p", _ca) + """ as proximo_ano,
+               """ + corte_ano.sql_data_pedido(conn, "p") + """ as data_pedido_ref,
                c.razao_social as cliente_nome,
                c.nome_fantasia,
                COUNT(i.id) as total_itens,
@@ -2922,8 +2926,10 @@ def meus_pedidos(current_user: dict = Depends(get_current_user)):
     try:
         uid = current_user["id"]
         desde = _vendedor_desde(conn)
+        _flag_ca = corte_ano.sql_flag(conn, "p")
         rows = conn.execute(f"""
             SELECT p.id, p.numero_pedido, p.status, p.status_desde, p.prazo_entrega,
+                   {_flag_ca} AS proximo_ano,
                    p.transportadora, p.frete, p.previsao_entrega, p.retirada_prevista,
                    p.cotacao_enviada_em, p.cotacao_enviada_por, p.cotacao_numero, p.cliente_id, p.created_at,
                    COALESCE(p.para_estoque_cliente,0) AS para_estoque_cliente,
@@ -4433,6 +4439,7 @@ def registrar_retirada(id: int, body: RetiradaIn, current_user: dict = Depends(g
 @router.get("/alertas/resumo")
 def alertas_pedidos():
     conn = get_conn()
+    _fora = corte_ano.sql_fora_atraso(conn, "p")
     # Mesma regra do card "Pedidos Críticos" do Dashboard: um pedido já
     # produzido ou enviado só conta como vencido/urgente se ainda tiver
     # item de revenda (tampa etc.) pendente de separação. Sem isso, esse
@@ -4454,13 +4461,13 @@ def alertas_pedidos():
         SELECT COUNT(*) FROM pedidos p
         WHERE p.status NOT IN ('entregue')
         AND julianday(p.prazo_entrega) < julianday('now')
-        {filtro_produzido_enviado}
+        {filtro_produzido_enviado}{_fora}
     """).fetchone()[0]
     urgentes = conn.execute(f"""
         SELECT COUNT(*) FROM pedidos p
         WHERE p.status NOT IN ('entregue')
         AND julianday(p.prazo_entrega) - julianday('now') BETWEEN 0 AND 3
-        {filtro_produzido_enviado}
+        {filtro_produzido_enviado}{_fora}
     """).fetchone()[0]
     em_aberto = conn.execute("""
         SELECT COUNT(*) FROM pedidos WHERE status = 'aberto'
@@ -4473,7 +4480,7 @@ def alertas_pedidos():
         JOIN pedidos_clientes c ON p.cliente_id = c.id
         WHERE p.status NOT IN ('entregue')
         AND julianday(p.prazo_entrega) - julianday('now') <= 3
-        {filtro_produzido_enviado}
+        {filtro_produzido_enviado}{_fora}
         ORDER BY p.prazo_entrega ASC
         LIMIT 5
     """).fetchall()
@@ -4493,6 +4500,7 @@ def fila_producao(status: Optional[str] = None):
     query = """
         SELECT i.*,
                p.numero_pedido, p.prazo_entrega, p.vendedor,
+               """ + corte_ano.sql_flag(conn, "p") + """ as proximo_ano,
                c.razao_social as cliente_nome,
                CAST(julianday(p.prazo_entrega) - julianday('now') AS INTEGER) as dias_restantes,
                ep.nome as produto_nome_estoque
@@ -4654,10 +4662,114 @@ def _status_efetivo_rel(stored, itens):
     return stored
 
 
+# ─── CORTE DE ANO ("📅 Pedidos para o próximo ano") ──────────────────────────
+class CorteAnoIn(BaseModel):
+    ativo: bool = False
+    corte: Optional[str] = ""
+    inicio: Optional[str] = ""
+    rotulo: Optional[str] = ""
+
+
+@router.get("/corte-ano")
+def ver_corte_ano(current_user: dict = Depends(get_current_user)):
+    """Configuração do corte + quantos pedidos em aberto estão em cada grupo (todos os perfis veem)."""
+    conn = get_conn()
+    try:
+        cfg = corte_ano.config(conn)
+        cfg["pode_editar"] = current_user.get("role") == "gestor"
+        cfg["pode_excecao"] = verificar_permissao("pedidos", "editar", current_user)
+        if cfg["vigente"]:
+            f = corte_ano.sql_flag(conn, "p", cfg)
+            r = conn.execute(f"""SELECT SUM(CASE WHEN {f} = 1 THEN 1 ELSE 0 END) AS proximo,
+                                        SUM(CASE WHEN {f} = 0 THEN 1 ELSE 0 END) AS agora,
+                                        SUM(CASE WHEN COALESCE(p.corte_excecao,'') <> '' THEN 1 ELSE 0 END) AS excecoes
+                                 FROM pedidos p WHERE p.status IN ('aberto','em_producao')""").fetchone()
+            cfg["contagem"] = {k: (r[k] or 0) for k in ("proximo", "agora", "excecoes")}
+        return cfg
+    finally:
+        conn.close()
+
+
+@router.put("/corte-ano")
+def salvar_corte_ano(body: CorteAnoIn, current_user: dict = Depends(get_current_user)):
+    exigir_gestor(current_user)
+    corte = corte_ano._data_ok(body.corte)
+    inicio = corte_ano._data_ok(body.inicio)
+    if body.ativo and not corte:
+        raise HTTPException(400, "Informe a data de corte.")
+    if (body.corte or "").strip() and not corte or (body.inicio or "").strip() and not inicio:
+        raise HTTPException(400, "Data inválida.")
+    if corte and inicio and inicio <= corte:
+        raise HTTPException(400, "O início da produção precisa ser depois da data de corte.")
+    rotulo = " ".join((body.rotulo or "").split())[:30]
+    conn = get_conn()
+    try:
+        antes = corte_ano.config(conn)
+        for k, v in (("corte_ano_ativo", "1" if body.ativo else "0"), ("corte_ano_data", corte),
+                     ("corte_ano_inicio", inicio), ("corte_ano_rotulo", rotulo)):
+            if conn.execute("SELECT 1 FROM configuracoes WHERE chave=?", (k,)).fetchone():
+                conn.execute("UPDATE configuracoes SET valor=? WHERE chave=?", (v, k))
+            else:
+                conn.execute("INSERT INTO configuracoes (chave, valor) VALUES (?, ?)", (k, v))
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'corte_ano', 'configuracoes', 0, 'Corte de ano', ?, ?)""",
+                     (_nome_usuario(current_user),
+                      f"{'ligado' if antes['ativo'] else 'desligado'} {antes['corte']} → {antes['inicio']}",
+                      f"{'ligado' if body.ativo else 'desligado'} {corte} → {inicio}"))
+        conn.commit()
+        return {"mensagem": "Corte de ano salvo", **corte_ano.config(conn)}
+    finally:
+        conn.close()
+
+
+class CorteExcecaoIn(BaseModel):
+    acao: str            # 'agora' | 'proximo' | 'limpar'
+    motivo: Optional[str] = ""
+
+
+@router.post("/{id}/corte-excecao")
+def excecao_corte_ano(id: int, body: CorteExcecaoIn, current_user: dict = Depends(get_current_user)):
+    """⏩ Produzir agora (pedido depois do corte) ou 📅 Passar para o próximo ano (pedido antes do corte).
+    'limpar' volta a valer a regra pela data do SAC."""
+    if not verificar_permissao("pedidos", "editar", current_user):
+        raise HTTPException(403, "Sem permissão para mudar o pedido de grupo.")
+    if body.acao not in ("agora", "proximo", "limpar"):
+        raise HTTPException(400, "Ação inválida.")
+    motivo = (body.motivo or "").strip()
+    if body.acao != "limpar" and len(motivo) < 3:
+        raise HTTPException(400, "Informe o motivo.")
+    conn = get_conn()
+    try:
+        cfg = corte_ano.config(conn)
+        if not cfg["vigente"]:
+            raise HTTPException(400, "O corte de ano não está ligado.")
+        ped = conn.execute("SELECT id, numero_pedido, corte_excecao FROM pedidos WHERE id=?", (id,)).fetchone()
+        if not ped:
+            raise HTTPException(404, "Pedido não encontrado")
+        quem = _nome_usuario(current_user)
+        if body.acao == "limpar":
+            conn.execute("""UPDATE pedidos SET corte_excecao=NULL, corte_excecao_motivo=NULL, corte_excecao_por=?,
+                            corte_excecao_em=datetime('now','localtime') WHERE id=?""", (quem, id))
+        else:
+            conn.execute("""UPDATE pedidos SET corte_excecao=?, corte_excecao_motivo=?, corte_excecao_por=?,
+                            corte_excecao_em=datetime('now','localtime') WHERE id=?""", (body.acao, motivo, quem, id))
+        txt = {"agora": "Produzir agora", "proximo": f"Passar para {cfg['rotulo']}", "limpar": "Voltar à regra da data"}[body.acao]
+        conn.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                        VALUES (?, 'corte_excecao', 'pedidos', ?, ?, ?, ?)""",
+                     (quem, id, f"Pedido {ped['numero_pedido']}: {txt}" + (f" — {motivo}" if motivo else ""),
+                      ped["corte_excecao"] or "", "" if body.acao == "limpar" else body.acao))
+        conn.commit()
+        flag = conn.execute(f"SELECT {corte_ano.sql_flag(conn, 'p', cfg)} FROM pedidos p WHERE p.id=?", (id,)).fetchone()[0]
+        return {"mensagem": f"Pedido {ped['numero_pedido']}: {txt}.", "proximo_ano": bool(flag)}
+    finally:
+        conn.close()
+
+
 @router.get("/relatorio-abertos")
 def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
                               vendedor_id: Optional[int] = None,
                               prazo_ate: Optional[str] = None,
+                              grupo: Optional[str] = None,
                               current_user: dict = Depends(get_current_user)):
     """Relatório de pedidos em aberto (gestor e produção).
     status: lista separada por vírgula, comparada com o status efetivo (o mesmo da lista
@@ -4669,8 +4781,11 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
     hoje = date.today()
     conn = get_conn()
     try:
+        _ca = corte_ano.config(conn)
         sql = """
             SELECT p.id, p.numero_pedido, p.status, p.prazo_entrega, p.created_at,
+                   """ + corte_ano.sql_flag(conn, "p", _ca) + """ AS proximo_ano,
+                   """ + corte_ano.sql_data_pedido(conn, "p") + """ AS data_pedido_ref,
                    p.vendedor, p.vendedor_usuario_id, uv.nome AS vendedor_usuario_nome,
                    p.prioridade_status, p.info_observacao,
                    c.razao_social AS cliente_nome, c.nome_fantasia,
@@ -4695,6 +4810,8 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
         if prazo_ate:
             sql += " AND date(p.prazo_entrega) <= date(?)"
             params.append(prazo_ate)
+        if grupo in ("agora", "proximo") and _ca["vigente"]:
+            sql += f" AND {corte_ano.sql_flag(conn, 'p', _ca)} = {1 if grupo == 'proximo' else 0}"
         try:
             peds = conn.execute(sql + " ORDER BY p.prazo_entrega ASC, p.numero_pedido", params).fetchall()
         except Exception:
@@ -4730,7 +4847,8 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
         conn.close()
 
     pedidos, por_produto = [], {}
-    resumo = {"pedidos": 0, "atrasados": 0, "vence_3d": 0, "falta_produzir": 0.0, "itens_pendentes": 0}
+    resumo = {"pedidos": 0, "atrasados": 0, "vence_3d": 0, "falta_produzir": 0.0, "itens_pendentes": 0,
+              "proximo_ano": 0}
     for r in peds:
         itens = itens_por.get(r["id"], [])
         st = _status_efetivo_rel(r["status"], itens)
@@ -4741,6 +4859,7 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
         except Exception:
             dias = None
         conta_prazo = st not in ("em_estoque",) + STATUS_POS_PRODUCAO
+        prox = bool(r["proximo_ano"])
         qtd_total = sum(i["quantidade"] for i in itens)
         qtd_feita = sum(min(i["produzida"], i["quantidade"]) for i in itens if not i["revenda"])
         qtd_prod = sum(i["quantidade"] for i in itens if not i["revenda"])
@@ -4749,7 +4868,8 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
             "id": r["id"], "numero_pedido": r["numero_pedido"],
             "cliente": r["nome_fantasia"] or r["cliente_nome"], "razao_social": r["cliente_nome"],
             "vendedor": r["vendedor_usuario_nome"] or r["vendedor"] or "",
-            "data_pedido": str(r["created_at"] or "")[:10], "prazo": str(r["prazo_entrega"] or "")[:10],
+            "data_pedido": str(r["data_pedido_ref"] or r["created_at"] or "")[:10], "prazo": str(r["prazo_entrega"] or "")[:10],
+            "proximo_ano": prox,
             "dias": dias if conta_prazo else None, "status": st,
             "prioridade": r["prioridade_status"] == "aprovada",
             "origem": "SAC" if r["do_sac"] else "Manual", "tem_arte": bool(r["qtd_artes"]),
@@ -4760,7 +4880,9 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
                       for i in itens],
         })
         resumo["pedidos"] += 1
-        if conta_prazo and dias is not None:
+        if prox:
+            resumo["proximo_ano"] += 1
+        elif conta_prazo and dias is not None:
             if dias < 0:
                 resumo["atrasados"] += 1
             elif dias <= 3:
@@ -4780,11 +4902,12 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
                 g["prazo_mais_proximo"] = pz
 
     def _ordem(p):
-        return (p["dias"] is None, p["dias"] if p["dias"] is not None else 0, p["numero_pedido"] or "")
+        return (p["proximo_ano"], p["dias"] is None, p["dias"] if p["dias"] is not None else 0, p["numero_pedido"] or "")
     pedidos.sort(key=_ordem)
     return {
         "gerado_em": __import__("datetime").datetime.now().strftime("%d/%m/%Y %H:%M"),
         "filtro_status": filtro, "resumo": resumo, "pedidos": pedidos, "vendedores": vendedores,
+        "corte_ano": _ca,
         "por_produto": sorted(por_produto.values(), key=lambda g: (g["prazo_mais_proximo"] or "9999", -g["falta"])),
     }
 
@@ -4793,7 +4916,9 @@ def relatorio_pedidos_abertos(status: Optional[str] = "aberto,em_producao",
 def buscar_pedido(id: int, current_user: dict = Depends(get_current_user)):
     conn = get_conn()
     pedido = conn.execute("""
-        SELECT p.*, c.razao_social as cliente_nome, c.nome_fantasia,
+        SELECT p.*, """ + corte_ano.sql_flag(conn, "p") + """ as proximo_ano,
+               """ + corte_ano.sql_data_pedido(conn, "p") + """ as data_pedido_ref,
+               c.razao_social as cliente_nome, c.nome_fantasia,
                c.cnpj as cliente_cnpj, c.telefone as cliente_telefone,
                c.cep as cliente_cep, c.logradouro as cliente_logradouro,
                c.numero as cliente_numero, c.complemento as cliente_complemento,

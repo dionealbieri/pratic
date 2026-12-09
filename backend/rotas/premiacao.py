@@ -226,8 +226,10 @@ def dashboard(mes: str, incluir_produzidos_enviados: bool = False):
     pedidos_pendentes = conn.execute(f"""
         SELECT COUNT(*) FROM pedidos p WHERE p.status != 'entregue' {filtro_produzido_enviado}
     """).fetchone()[0]
+    import corte_ano
+    _fora_ca = corte_ano.sql_fora_atraso(conn, "p")   # pedidos do próximo ano não contam como atrasados
     pedidos_atrasados = conn.execute(f"""
-        SELECT COUNT(*) FROM pedidos p WHERE p.status != 'entregue' AND p.prazo_entrega < ? {filtro_produzido_enviado}
+        SELECT COUNT(*) FROM pedidos p WHERE p.status != 'entregue' AND p.prazo_entrega < ? {filtro_produzido_enviado}{_fora_ca}
     """, (hoje,)).fetchone()[0]
 
     # 5. Lista de Pedidos Críticos (Atrasados ou vencendo nos próximos 3 dias, não entregues)
@@ -238,7 +240,7 @@ def dashboard(mes: str, incluir_produzidos_enviados: bool = False):
         JOIN pedidos_clientes c ON p.cliente_id = c.id
         WHERE p.status != 'entregue'
           AND (p.prazo_entrega < ? OR julianday(p.prazo_entrega) - julianday(?) <= 3)
-          {filtro_produzido_enviado}
+          {filtro_produzido_enviado}{_fora_ca}
         ORDER BY p.prazo_entrega ASC
         LIMIT 5
     """, (hoje, hoje, hoje)).fetchall()
