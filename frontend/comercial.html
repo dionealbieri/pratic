@@ -14,7 +14,7 @@
 </script>
 <link rel="stylesheet" href="css/common.css?v=20261109c">
 <script src="/js/cotacao.js?v=20261117-cubado2"></script>
-<script src="/js/estoque-cliente.js?v=20261207-estcli7"></script>
+<script src="/js/estoque-cliente.js?v=20261209-corte1"></script>
 <script src="/js/producao-cliente.js?v=20261204-pcli3"></script>
 <style>
   body {
@@ -1307,7 +1307,14 @@ function mpFilaInfo(p) {
   if (f.prioridade_status === 'recusada') h += '<div style="font-size:11px;color:#f87171;margin-top:2px">Prioridade recusada</div>';
   return h;
 }
-const mpSeloNovo = p => Number(p.cliente_novo) ? ' <span class="mp-novo" title="Cliente novo: primeiro pedido dele">NOVO</span>' : '';
+const mpSeloNovo = p => (Number(p.cliente_novo) ? ' <span class="mp-novo" title="Cliente novo: primeiro pedido dele">NOVO</span>' : '') + mpTagCorte(p);
+// Corte de ano: pedido feito depois da data de corte → produção só no próximo ano (o prazo não muda)
+window._corteAno = null;
+const mpTagCorte = p => {
+  if (!Number(p && p.proximo_ano)) return '';
+  const rot = esc((window._corteAno && window._corteAno.rotulo) || 'Próximo ano');
+  return ` <span title="Pedido para ${rot}: feito depois do corte de ano, a produção começa em ${rot}" style="display:inline-block;margin-left:4px;background:rgba(59,130,246,.16);color:var(--accent2);border:1px solid rgba(59,130,246,.45);font-size:10px;font-weight:800;border-radius:6px;padding:2px 6px;vertical-align:middle;white-space:nowrap">📅 ${rot}</span>`;
+};
 const mpNomeCli = o => o && o.cliente_id ? `<button type="button" class="mp-cli" title="Ver a ficha do cliente" onclick="mpAbrirFicha(${o.cliente_id})">${esc(o.cliente_nome)}</button>` : esc((o && o.cliente_nome) || '—');
 // Chave de acesso da NF (44 dígitos), lida sozinha do PDF da nota anexado pela Expedição
 function mpChaveNf(ch) {
@@ -1937,6 +1944,7 @@ async function excluirPedidoVendedor(id) {
 
 async function loadPedidosCom() {
   if (window._permExcluirCarregada !== true) { window._permExcluirCarregada = true; await carregarPermissaoExcluir(); }
+  if (!window._corteAno) { try { window._corteAno = await req('/pedidos/corte-ano'); } catch (e) { window._corteAno = {}; } }
   // O trabalho do dia vem do /meus (loadMeusPedidos). Aqui: histórico do mês, "Todos" e "Meu mês" — só o período e a página da tela.
   await Promise.all(['concluidos', 'todos', 'mes'].map(q => mpCarregarHist(q).catch(() => {})));
   window._comLista = mpPedidosTodos();
