@@ -7413,6 +7413,14 @@ async function _carregarHistoricoProducaoPedido(id) {
     const podeIncluir = (window.usuarioLogado && window.usuarioLogado.role === 'gestor') || temPermissao('pedidos', 'editar');
     const candidatos = resumo.filter(x => !x.fora_do_pedido && !x.revenda && x.pedido > 0 && x.produzido < x.pedido && x.produto_id);
     const situacao = r => {
+      // Revenda (tampa etc.) não é produzida: a conferência é pela separação do estoque
+      if (r.revenda && !r.fora_do_pedido) {
+        const sep = r.separado || 0;
+        const tag = '<span style="font-size:11px;padding:1px 7px;border-radius:9px;background:rgba(59,130,246,.15);color:#3b82f6">🛒 Revenda</span> ';
+        if (sep >= r.pedido && r.pedido > 0) return tag + '<span style="color:var(--success);font-weight:600">✔ Separado</span>';
+        if (sep > 0) return tag + '<span style="color:var(--warn);font-weight:600">Separado em parte</span>';
+        return tag + '<span style="color:var(--muted)">A separar</span>';
+      }
       if (r.fora_do_pedido) {
         let h = '<span style="color:var(--danger);font-weight:600">⚠ Fora do pedido</span>';
         if (podeIncluir && r.produto_id) {
@@ -7440,9 +7448,13 @@ async function _carregarHistoricoProducaoPedido(id) {
             <td>${r.produto_nome || '—'}</td>
             <td>${r.produto_marca || '—'}</td>
             <td>${fmtNum(r.pedido)}</td>
+            ${r.revenda && !r.fora_do_pedido && !r.produzido ? `
+            <td style="color:var(--muted)" title="Revenda: não passa pela produção">—</td>
+            <td style="color:var(--muted)">—</td>
+            <td title="Falta separar do estoque">${fmtNum(Math.max((r.pedido || 0) - (r.separado || 0), 0))}</td>` : `
             <td>${fmtNum(r.produzido)}</td>
             <td style="color:${r.perda > 0 ? 'var(--danger)' : 'inherit'}">${fmtNum(r.perda)}</td>
-            <td>${fmtNum(r.falta)}</td>
+            <td>${fmtNum(r.falta)}</td>`}
             <td>${situacao(r)}</td>
           </tr>`).join('')}
         </tbody>
