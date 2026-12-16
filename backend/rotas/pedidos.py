@@ -5014,7 +5014,8 @@ def historico_producao_pedido(id: int):
     """, (pedido["numero_pedido"],)).fetchall()
     itens = conn.execute("""
         SELECT i.produto_id, SUM(i.quantidade) as pedido, ep.nome as produto_nome, ep.marca as produto_marca,
-               MAX(CASE WHEN ec.tipo = 'revenda' THEN 1 ELSE 0 END) as revenda
+               MAX(CASE WHEN ec.tipo = 'revenda' THEN 1 ELSE 0 END) as revenda,
+               SUM(CASE WHEN i.status = 'entregue' THEN i.quantidade ELSE 0 END) as separado
         FROM pedidos_itens i
         LEFT JOIN estoque_produtos ep ON ep.id = i.produto_id
         LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id
@@ -5038,6 +5039,7 @@ def historico_producao_pedido(id: int):
             "produto_marca": it["produto_marca"], "produto_tamanho": _tamanho_do_nome(it["produto_nome"]),
             "pedido": it["pedido"] or 0, "produzido": 0, "perda": 0, "sobra": 0, "fora_do_pedido": False,
             "revenda": bool(it["revenda"]),
+            "separado": it["separado"] or 0,   # revenda não é produzida: é separada do estoque
         }
     for l in resultado:
         r = resumo.get(l["produto_id"])
