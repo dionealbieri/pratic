@@ -1419,6 +1419,15 @@ def sincronizar_progresso_por_numero(cur, numero_pedido):
         _sincronizar_progresso_itens(cur, r["id"])
 
 
+def _item_eh_revenda(cur, produto_id):
+    """Item de revenda (tampa etc.) não é produzido: é separado do estoque."""
+    if not produto_id:
+        return False
+    r = cur.execute("""SELECT ec.tipo FROM estoque_produtos ep
+                       LEFT JOIN estoque_categorias ec ON ec.id = ep.categoria_id WHERE ep.id=?""", (produto_id,)).fetchone()
+    return bool(r and r["tipo"] == "revenda")
+
+
 def _recalc_status_pedido(cur, pedido_id):
     """Recalcula o status do pedido a partir do progresso real dos itens (qtd_produzida)."""
     # Obter status atual para preservar 'enviado' se for o caso
@@ -5219,6 +5228,7 @@ def atualizar_pedido(id: int, p: PedidoIn, current_user: dict = Depends(get_curr
                 return eid
         return None
 
+    reabrir = []   # itens concluídos que receberam complemento
     for item in p.itens:
         eid = _achar_existente(item)
         vunit = item.valor_unitario or 0.0
@@ -5235,6 +5245,15 @@ def atualizar_pedido(id: int, p: PedidoIn, current_user: dict = Depends(get_curr
                 produto_id=?, descricao=?, quantidade=?, unidade=?, valor_unitario=?, desconto=?, insumo_vinculado_id=?
                 WHERE id=?""",
                 (item.produto_id, item.descricao, item.quantidade, item.unidade, vunit, item.desconto or 0, item.insumo_vinculado_id, eid))
+            # Complemento: aumentou a quantidade de um item de produção que já estava concluído
+            # (produzido/entregue) → o item volta para produção para aceitar o lançamento do restante.
+            ant = existentes[eid]
+            nova_q = item.quantidade or 0
+            if (nova_q > (ant["quantidade"] or 0) and nova_q > (ant["qtd_produzida"] or 0)
+                    and ant["status"] in ("produzido", "entregue") and not _item_eh_revenda(cur, item.produto_id)):
+                cur.execute("UPDATE pedidos_itens SET status=? WHERE id=?",
+                            ("em_producao" if (ant["qtd_produzida"] or 0) > 0 else "aberto", eid))
+                reabrir.append(f"{item.descricao}: {(ant['quantidade'] or 0):g} → {nova_q:g}")
         else:
             cur.execute("""INSERT INTO pedidos_itens
                 (pedido_id, produto_id, descricao, quantidade, unidade, valor_unitario, desconto, insumo_vinculado_id, qtd_produzida, status)
@@ -5258,10 +5277,24 @@ def atualizar_pedido(id: int, p: PedidoIn, current_user: dict = Depends(get_curr
 
     _gravar_info_producao(cur, id, p.info_producao, current_user)
     _auto_vincular_itens(conn)
+    msg = "Pedido atualizado"
+    if reabrir:
+        # Pedido já concluído (produzido, na expedição ou entregue) volta para produção por causa do complemento
+        st_ant = atual["status"]
+        if st_ant not in ("aberto", "em_producao"):
+            cur.execute("UPDATE pedidos SET status='em_producao' WHERE id=?", (id,))
+        try:
+            cur.execute("""INSERT INTO auditoria (usuario, acao, entidade, entidade_id, descricao, valor_anterior, valor_novo)
+                           VALUES (?, 'complemento_pedido', 'pedidos', ?, ?, ?, 'em_producao')""",
+                        (current_user.get("nome") or current_user.get("usuario") or "", id,
+                         f"Pedido {p.numero_pedido}: " + "; ".join(reabrir), st_ant))
+        except Exception:
+            pass
+        msg = "Pedido atualizado — complemento: o pedido voltou para produção para lançar o restante"
     _recalc_status_pedido(cur, id)
     conn.commit()
     conn.close()
-    return {"mensagem": "Pedido atualizado"}
+    return {"mensagem": msg}
 
 class DespachoIn(BaseModel):
     transportadora: Optional[str] = ""
