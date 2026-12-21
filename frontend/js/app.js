@@ -1118,7 +1118,14 @@ function _anexoHtmlCom(r) {
 // ─── MODAL ───────────────────────────────────────────────────────────────────
 
 function openModal(id) { document.getElementById(id).classList.add('open'); }
-function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function closeModal(id) {
+  document.getElementById(id).classList.remove('open');
+  // Edição de produção aberta pelo pedido: ao cancelar, volta para o pedido
+  if (id === 'modal-producao' && window._prodVoltarPedido) {
+    const pid = window._prodVoltarPedido; window._prodVoltarPedido = null;
+    if (typeof verDetalhesPedido === 'function') verDetalhesPedido(pid);
+  }
+}
 
 document.querySelectorAll('.modal-overlay').forEach(m => {
   m.addEventListener('click', e => { if (e.target === m) m.classList.remove('open'); });
@@ -2196,6 +2203,7 @@ let revendaProdutos = [];
 const TIPOS_PERDA_MOD = ['Quebra','Defeito','Erro na Produção','Mal formado','Fora de especificação','Falta na embalagem','Outros'];
 
 async function openModalProducao() {
+  window._prodVoltarPedido = null;
   if (typeof _prodParaEstoqueReset === 'function') _prodParaEstoqueReset();
   const [mqs, cols, prods, pedidos] = await Promise.all([
     api('/maquinas/'),
@@ -3177,7 +3185,10 @@ async function executarSalvarProducao() {
 
       showAlert('Produção registrada! Total: ' + fmtNum(totalProducao) + ' peças');
     }
+    // Edição aberta pelo pedido: fechar volta para o pedido com o histórico atualizado
+    const _voltouPedido = !!window._prodVoltarPedido;
     closeModal('modal-producao');
+    if (_voltouPedido) return;
     // Atualizar seletor de mês para o mês do registro salvo
     const mesEl = document.getElementById('prod-mes');
     if (mesEl) mesEl.value = data.slice(0, 7);
@@ -7473,7 +7484,7 @@ async function _carregarHistoricoProducaoPedido(id) {
       ${resumoHtml}
       <div class="table-head"><span class="table-head-title">Histórico de Produção</span></div>
       <table>
-        <thead><tr><th>Data</th><th>Operador</th><th>Máquina</th><th>ML</th><th>Marca</th><th>Qtd Produzida</th><th>Perda</th><th>Sobra</th></tr></thead>
+        <thead><tr><th>Data</th><th>Operador</th><th>Máquina</th><th>ML</th><th>Marca</th><th>Qtd Produzida</th><th>Perda</th><th>Sobra</th>${temPermissao('producao', 'editar') ? '<th></th>' : ''}</tr></thead>
         <tbody>${lancamentos.map(l => `
           <tr>
             <td>${fmtDate(l.data)}</td>
@@ -7484,6 +7495,7 @@ async function _carregarHistoricoProducaoPedido(id) {
             <td>${fmtNum(l.producao)}</td>
             <td style="color:${l.perda_quantidade > 0 ? 'var(--danger)' : 'inherit'}">${fmtNum(l.perda_quantidade)}</td>
             <td style="color:${l.sobra_quantidade > 0 ? 'var(--success)' : 'inherit'}">${fmtNum(l.sobra_quantidade)}</td>
+            ${temPermissao('producao', 'editar') ? `<td style="white-space:nowrap"><button class="btn btn-sm btn-secondary" title="Lançar perdas e sobras deste lançamento" onclick="editarProducaoDoPedido(${l.id}, '${l.data}', ${id})">✏️ Perdas/sobras</button></td>` : ''}
           </tr>`).join('')}
         </tbody>
       </table>
@@ -7492,6 +7504,25 @@ async function _carregarHistoricoProducaoPedido(id) {
     wrap.innerHTML = `<div class="table-head"><span class="table-head-title">Histórico de Produção</span></div><div style="padding:12px;color:var(--danger);font-size:13px">${e.message}</div>`;
   }
 }
+
+// Abre a edição do lançamento de produção direto do pedido (perdas por motivo e sobra),
+// sem precisar procurar o lançamento na tela de Produção.
+window._prodVoltarPedido = null;
+async function editarProducaoDoPedido(lancId, data, pedidoId) {
+  try {
+    const mes = String(data || '').slice(0, 7);
+    const rows = await api('/producao/?mes=' + encodeURIComponent(mes));
+    const r = (rows || []).find(x => x.id === lancId);
+    if (!r) { showAlert('Lançamento não encontrado', 'danger'); return; }
+    window._prodRowsById = window._prodRowsById || {};
+    window._prodRowsById[r.id] = r;
+    await editarProducao(r.id, r.colaborador_id, r.maquina_id, r.data, r.meta, r.producao,
+      r.produto_estoque_id || null, r.perda_quantidade || 0, r.sobra_quantidade || 0, r.pedido_numero || '');
+    window._prodVoltarPedido = pedidoId;   // depois de abrir (openModalProducao zera)
+    closeModal('modal-ped-detalhe');       // a edição abre por cima; ao salvar ou fechar, o pedido volta
+  } catch (e) { showAlert(e.message, 'danger'); }
+}
+window.editarProducaoDoPedido = editarProducaoDoPedido;
 
 async function acertarProducaoPedido(id) {
   if (!confirm('Acertar o progresso deste pedido pelo histórico de produção?\n\nO "produzido" de cada item passa a ser a soma dos lançamentos. O que faltar volta a ficar liberado para lançar na Produção.')) return;
