@@ -595,7 +595,7 @@ async function loadDashboard() {
       <div class="rank-num ${i===0?'gold':i===1?'silver':''}">${i+1}º</div>
       <div class="rank-info">
         <div class="rank-name">${op.colaborador}</div>
-        <div class="rank-detail">Média: ${fmtNum(Math.round(op.media_diaria||0))} | Total: ${fmtNum(op.total_producao)} | Dias: ${op.dias_trabalhados}</div>
+        <div class="rank-detail">Média: ${fmtNum(Math.round(op.media_diaria||0))} | Total: ${fmtNum(op.total_producao)} | Dias úteis: ${op.dias_trabalhados}${op.dias_extras ? ' (+' + op.dias_extras + ' sáb./fer.)' : ''}</div>
       </div>
       <div class="rank-premio">
         ${op.eh_lider ? `<span class="pill pill-info" style="font-size:11px">Líder · não concorre</span>` : op.elegivel ? `<div class="rank-valor">${fmtBRL(op.valor_premio)}</div><span class="pill pill-success" style="font-size:11px">✓ Premiado</span>` : `<span class="pill pill-danger">Abaixo da meta</span>`}
@@ -611,7 +611,7 @@ async function loadDashboard() {
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <div><div class="card-label">Total</div><div style="font-family:var(--fh);font-size:18px;font-weight:800;color:var(--accent)">${fmtNum(op.total_producao)}</div></div>
         <div><div class="card-label">Média/dia</div><div style="font-family:var(--fh);font-size:18px;font-weight:800;color:var(--accent2)">${fmtNum(Math.round(op.media_diaria||0))}</div></div>
-        <div><div class="card-label">Dias trab.</div><div style="font-family:var(--fh);font-size:18px;font-weight:800">${op.dias_trabalhados}</div></div>
+        <div><div class="card-label">Dias úteis</div><div style="font-family:var(--fh);font-size:18px;font-weight:800">${op.dias_trabalhados}${op.dias_extras ? '<span style="font-size:11px;color:var(--muted)"> +' + op.dias_extras + ' sáb./fer.</span>' : ''}</div></div>
         <div><div class="card-label">Prêmio</div><div style="font-family:var(--fh);font-size:18px;font-weight:800;color:var(--success)">${fmtBRL(op.valor_premio)}</div></div>
       </div>
     </div>`).join('');
@@ -918,7 +918,7 @@ async function loadPremiacao() {
     ? ops.map((op,i) => `<div class="rank-card">
         <div class="rank-num ${i===0?'gold':i===1?'silver':''}">${i+1}º</div>
         <div class="rank-info"><div class="rank-name">${op.colaborador}</div>
-        <div class="rank-detail">Média: ${fmtNum(Math.round(op.media_diaria||0))} pçs/dia | ${op.dias_trabalhados} dias</div></div>
+        <div class="rank-detail">Média: ${fmtNum(Math.round(op.media_diaria||0))} pçs/dia | ${op.dias_trabalhados} dias úteis${op.dias_extras ? ' (+' + op.dias_extras + ' sáb./fer.)' : ''}</div></div>
         <div class="rank-premio">${op.eh_lider
           ? `<span class="pill pill-info" style="font-size:11px">Líder · não concorre</span>`
           : op.elegivel
