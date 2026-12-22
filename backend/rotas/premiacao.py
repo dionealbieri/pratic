@@ -35,9 +35,10 @@ def premiacao_operadores(mes: str):
             c.nome as colaborador,
             c.tipo as tipo,
             COALESCE((SELECT concorre_premio FROM colaborador_tipos WHERE LOWER(nome)=LOWER(c.tipo)), 1) as concorre_premio,
-            COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) as dias_trabalhados,
+            COALESCE(NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 AND strftime('%w', p.data) NOT IN ('0','6') AND p.data NOT IN (SELECT data FROM feriados) THEN p.data END), 0), COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END)) as dias_trabalhados,
+            COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) as dias_com_producao,
             SUM(CASE WHEN p.producao > 0 THEN p.producao ELSE 0 END) as total_producao,
-            SUM(CASE WHEN p.producao > 0 THEN p.producao ELSE 0 END) * 1.0 / NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END), 0) as media_diaria,
+            SUM(CASE WHEN p.producao > 0 THEN p.producao ELSE 0 END) * 1.0 / NULLIF(COALESCE(NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 AND strftime('%w', p.data) NOT IN ('0','6') AND p.data NOT IN (SELECT data FROM feriados) THEN p.data END), 0), COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END)), 0) as media_diaria,
             SUM(p.excedente) as excedente_total,
             p.meta as meta
         FROM producao_diaria p
@@ -55,6 +56,8 @@ def premiacao_operadores(mes: str):
     for r in rows:
         d = dict(r)
         d["excedente_total"] = (d.get("total_producao") or 0) - (d.get("dias_trabalhados") or 0) * (d.get("meta") or meta_global)
+        # sábado/domingo/feriado trabalhado: produção soma, o dia não entra na média
+        d["dias_extras"] = max(0, (d.get("dias_com_producao") or 0) - (d.get("dias_trabalhados") or 0))
         media = d["media_diaria"] or 0
         concorre = bool(d.get("concorre_premio"))
         d["eh_lider"] = not concorre
@@ -137,9 +140,10 @@ def dashboard(mes: str, incluir_produzidos_enviados: bool = False):
             c.nome as colaborador,
             c.tipo as tipo,
             COALESCE((SELECT concorre_premio FROM colaborador_tipos WHERE LOWER(nome)=LOWER(c.tipo)), 1) as concorre_premio,
-            COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) as dias_trabalhados,
+            COALESCE(NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 AND strftime('%w', p.data) NOT IN ('0','6') AND p.data NOT IN (SELECT data FROM feriados) THEN p.data END), 0), COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END)) as dias_trabalhados,
+            COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) as dias_com_producao,
             SUM(p.producao) as total_producao,
-            SUM(p.producao) * 1.0 / NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END), 0) as media_diaria,
+            SUM(p.producao) * 1.0 / NULLIF(COALESCE(NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 AND strftime('%w', p.data) NOT IN ('0','6') AND p.data NOT IN (SELECT data FROM feriados) THEN p.data END), 0), COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END)), 0) as media_diaria,
             SUM(p.excedente) as excedente_total,
             p.meta as meta
         FROM producao_diaria p
@@ -334,6 +338,8 @@ def dashboard(mes: str, incluir_produzidos_enviados: bool = False):
     for r in operadores:
         d = dict(r)
         d["excedente_total"] = (d.get("total_producao") or 0) - (d.get("dias_trabalhados") or 0) * (d.get("meta") or meta_global)
+        # sábado/domingo/feriado trabalhado: produção soma, o dia não entra na média
+        d["dias_extras"] = max(0, (d.get("dias_com_producao") or 0) - (d.get("dias_trabalhados") or 0))
         media = d["media_diaria"] or 0
         concorre = bool(d.get("concorre_premio"))
         d["eh_lider"] = not concorre

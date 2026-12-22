@@ -830,10 +830,11 @@ def resumo_mes(mes: str):
             c.id as colaborador_id,
             c.nome as colaborador,
             c.tipo,
-            COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) as dias_trabalhados,
+            COALESCE(NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 AND strftime('%w', p.data) NOT IN ('0','6') AND p.data NOT IN (SELECT data FROM feriados) THEN p.data END), 0), COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END)) as dias_trabalhados,
+            COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) as dias_com_producao,
             SUM(p.producao) as total_producao,
             CASE WHEN COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END) > 0
-                 THEN SUM(CASE WHEN p.producao > 0 THEN p.producao ELSE 0 END) / COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END)
+                 THEN SUM(CASE WHEN p.producao > 0 THEN p.producao ELSE 0 END) * 1.0 / COALESCE(NULLIF(COUNT(DISTINCT CASE WHEN p.producao > 0 AND strftime('%w', p.data) NOT IN ('0','6') AND p.data NOT IN (SELECT data FROM feriados) THEN p.data END), 0), COUNT(DISTINCT CASE WHEN p.producao > 0 THEN p.data END))
                  ELSE 0 END as media_diaria,
             SUM(p.excedente) as excedente_total,
             SUM(p.perda_quantidade) as total_perdas,
@@ -849,6 +850,8 @@ def resumo_mes(mes: str):
     for r in rows:
         d = dict(r)
         d["excedente_total"] = (d.get("total_producao") or 0) - (d.get("dias_trabalhados") or 0) * (d.get("meta") or meta_global)
+        # sábado/domingo/feriado trabalhado: produção soma, o dia não entra na média
+        d["dias_extras"] = max(0, (d.get("dias_com_producao") or 0) - (d.get("dias_trabalhados") or 0))
         d["elegivel"] = (d["media_diaria"] or 0) >= (d["meta"] or meta_global)
         result.append(d)
     return result
