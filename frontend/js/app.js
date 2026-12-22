@@ -1374,7 +1374,7 @@ async function loadDashboard(options = {}) {
             <div class="rank-detail">
               Média: ${fmtNum(Math.round(op.media_diaria || 0))} |
               Total: ${fmtNum(op.total_producao)} |
-              Dias: ${op.dias_trabalhados}
+              Dias úteis: ${op.dias_trabalhados}${op.dias_extras ? ` <span title="Sábado, domingo ou feriado trabalhado: a produção soma no total, mas o dia não entra na média" style="font-size:.8em;color:var(--accent2);font-weight:600">+${op.dias_extras} sáb./fer.</span>` : ''}
             </div>
           </div>
           <div class="rank-premio">
@@ -1412,8 +1412,8 @@ async function loadDashboard(options = {}) {
             <div style="font-family:var(--font-head);font-size:20px;font-weight:800;color:var(--accent2)">${fmtNum(Math.round(op.media_diaria || 0))}</div>
           </div>
           <div>
-            <div class="card-label">Dias Trabalhados</div>
-            <div style="font-family:var(--font-head);font-size:20px;font-weight:800">${op.dias_trabalhados}</div>
+            <div class="card-label">Dias úteis trabalhados</div>
+            <div style="font-family:var(--font-head);font-size:20px;font-weight:800">${op.dias_trabalhados}${op.dias_extras ? ` <span title="Sábado, domingo ou feriado trabalhado: a produção soma no total, mas o dia não entra na média" style="font-size:.8em;color:var(--accent2);font-weight:600">+${op.dias_extras} sáb./fer.</span>` : ''}</div>
           </div>
           <div>
             <div class="card-label">Excedente Total</div>
@@ -3256,7 +3256,7 @@ async function loadPremiacao() {
             <div class="rank-name">${op.colaborador}</div>
             <div class="rank-detail">
               Média: ${fmtNum(Math.round(op.media_diaria || 0))} pçs/dia &nbsp;|&nbsp;
-              ${op.dias_trabalhados} dias
+              ${op.dias_trabalhados} dias úteis${op.dias_extras ? ` <span title="Sábado, domingo ou feriado trabalhado: a produção soma no total, mas o dia não entra na média" style="font-size:.8em;color:var(--accent2);font-weight:600">+${op.dias_extras} sáb./fer.</span>` : ''}
             </div>
           </div>
           <div class="rank-premio">
@@ -4016,7 +4016,7 @@ async function loadRelPremiacao() {
     <div class="table-wrap" style="margin-bottom:20px">
       <div class="table-head"><span class="table-head-title">Operadores — ${mes}</span></div>
       <table><thead><tr><th>Pos.</th><th>Colaborador</th><th>Total</th><th>Média/Dia</th><th>Dias</th><th>Elegível</th><th>Prêmio</th></tr></thead>
-      <tbody>${ops.map((r,i)=>`<tr><td><strong>${i+1}º</strong></td><td>${r.colaborador}</td><td>${fmtNum(r.total_producao)}</td><td>${fmtNum(Math.round(r.media_diaria||0))}</td><td>${r.dias_trabalhados}</td><td><span class="pill ${r.eh_lider?'pill-info':(r.elegivel?'pill-success':'pill-danger')}">${r.eh_lider?'Líder':(r.elegivel?'✓':'✕')}</span></td><td>${fmtBRL(r.valor_premio)}</td></tr>`).join('')}</tbody>
+      <tbody>${ops.map((r,i)=>`<tr><td><strong>${i+1}º</strong></td><td>${r.colaborador}</td><td>${fmtNum(r.total_producao)}</td><td>${fmtNum(Math.round(r.media_diaria||0))}</td><td>${r.dias_trabalhados}${r.dias_extras ? ' +' + r.dias_extras + ' sáb./fer.' : ''}</td><td><span class="pill ${r.eh_lider?'pill-info':(r.elegivel?'pill-success':'pill-danger')}">${r.eh_lider?'Líder':(r.elegivel?'✓':'✕')}</span></td><td>${fmtBRL(r.valor_premio)}</td></tr>`).join('')}</tbody>
       </table></div>
     <div class="table-wrap">
       <div class="table-head"><span class="table-head-title">Auxiliares — ${mes}</span></div>
